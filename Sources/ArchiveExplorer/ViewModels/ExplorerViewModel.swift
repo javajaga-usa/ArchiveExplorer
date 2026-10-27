@@ -9,8 +9,8 @@ final class ExplorerViewModel: ObservableObject {
     @AppStorage("sniffSignatures") var sniffSignatures = true
     @AppStorage("removeQuarantine") var removeQuarantine = true
     @AppStorage("revealAfterExtract") var revealAfterExtract = false
-    @AppStorage("mediaFilesOnly") var mediaFilesOnly = false
-    @AppStorage("writeManifest") var writeManifest = false
+    @AppStorage("mediaFilesOnly") var mediaFilesOnly = true
+    @AppStorage("writeManifest") var writeManifest = true
 
     let playground = PlaygroundStore()
 
@@ -28,6 +28,9 @@ final class ExplorerViewModel: ObservableObject {
     @Published var searchText = ""
     @Published var kindFilter: ArchiveKind? = nil
     @Published var mediaOnly = false
+    // Remembers the toolbar filter across launches; on by default so code/setup
+    // archives are hidden unless the user turns it off.
+    @AppStorage("mediaOnlyDefault") private var mediaOnlyDefault = true
     @Published var mediaStatus: [URL: MediaInspector.MediaResult] = [:]
     @Published private(set) var isInspectingMedia = false
     private var inspectTask: Task<Void, Never>?
@@ -57,6 +60,7 @@ final class ExplorerViewModel: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
 
     init() {
+        mediaOnly = mediaOnlyDefault
         // Forward nested changes (Playground folder, recent folders) to views observing this model.
         playground.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
@@ -165,6 +169,7 @@ final class ExplorerViewModel: ObservableObject {
 
     func setMediaOnly(_ on: Bool) {
         mediaOnly = on
+        mediaOnlyDefault = on
         if on { inspectMedia() }
     }
 
