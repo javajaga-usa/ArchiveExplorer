@@ -3,7 +3,7 @@ import SwiftUI
 /// The File Explorer screen.
 struct ContentView: View {
     @EnvironmentObject private var viewModel: ExplorerViewModel
-    @State private var showProblems = false
+    @ViewState private var showProblems = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -115,7 +115,7 @@ struct ContentView: View {
         VStack(spacing: 14) {
             ProgressView(value: Double(viewModel.extractIndex), total: Double(max(viewModel.extractTotal, 1)))
                 .frame(width: 320)
-            Text("Extracting \(viewModel.extractIndex + 1) of \(viewModel.extractTotal)")
+            Text("Extracted \(viewModel.extractIndex) of \(viewModel.extractTotal) (parallel)")
                 .font(.headline)
             Text(viewModel.extractMessage)
                 .font(.callout)

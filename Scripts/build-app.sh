@@ -22,6 +22,7 @@ if [[ -f Resources/AppIcon.icns ]]; then
 fi
 
 echo "▸ Signing ($SIGN_ID)…"
+xattr -cr "$APP"   # strip Finder/quarantine metadata that breaks strict signature checks
 codesign --force --deep --options runtime \
   --entitlements Resources/ArchiveExplorer.entitlements \
   --sign "$SIGN_ID" "$APP"

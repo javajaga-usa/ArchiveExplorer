@@ -50,8 +50,7 @@ enum PermissionsHelper {
                 try? fm.setAttributes(attrs, ofItemAtPath: u.path)
             }
             if removeQuarantine {
-                var mutable = u
-                try? mutable.setResourceValue(nil, forKey: .quarantinePropertiesKey)
+                try? (u as NSURL).setResourceValue(nil, forKey: .quarantinePropertiesKey)
             }
         }
     }

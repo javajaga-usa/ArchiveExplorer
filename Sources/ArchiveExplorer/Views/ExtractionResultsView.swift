@@ -4,8 +4,8 @@ import SwiftUI
 struct ExtractionResultsView: View {
     @EnvironmentObject private var viewModel: ExplorerViewModel
     @Environment(\.dismiss) private var dismiss
-    @State private var passwordTarget: ExtractionResult?
-    @State private var password = ""
+    @ViewState private var passwordTarget: ExtractionResult?
+    @ViewState private var password = ""
 
     private var succeeded: Int { viewModel.results.filter { $0.status == .success }.count }
     private var failed: Int { viewModel.results.filter { $0.status == .failed }.count }

@@ -19,13 +19,15 @@ enum UniqueName {
         return fileName
     }
 
-    /// Returns a folder URL inside `parent` that does not exist yet.
-    static func folder(for archiveName: String, in parent: URL) -> URL {
+    /// Creates and returns a new folder inside `parent`. Creation is atomic (mkdir fails
+    /// if the name is taken), so parallel extractions of same-named archives never share a folder.
+    static func createFolder(for archiveName: String, in parent: URL) throws -> URL {
         let base = baseName(for: archiveName)
-        var candidate: URL
-        repeat {
-            candidate = parent.appendingPathComponent("\(base)_\(randomCode())", isDirectory: true)
-        } while FileManager.default.fileExists(atPath: candidate.path)
-        return candidate
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        while true {
+            let candidate = parent.appendingPathComponent("\(base)_\(randomCode())", isDirectory: true)
+            if mkdir(candidate.path, 0o755) == 0 { return candidate }
+            if errno != EEXIST { throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: candidate.path]) }
+        }
     }
 }

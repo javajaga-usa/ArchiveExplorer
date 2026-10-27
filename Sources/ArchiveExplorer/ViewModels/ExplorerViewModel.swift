@@ -131,7 +131,7 @@ final class ExplorerViewModel: ObservableObject {
     func rescan() { if let scanFolder { startScan(scanFolder) } }
 
     func cancelScan() {
-        Task { await scanner.cancel() }
+        scanner.cancel()
         isScanning = false
     }
 
@@ -153,29 +153,44 @@ final class ExplorerViewModel: ObservableObject {
         let opts = Extractor.Options(removeQuarantine: removeQuarantine, password: password)
         let extractor = Extractor(playground: playgroundURL, options: opts)
 
+        // Run up to one extraction per CPU core at a time. Each archive is a separate
+        // process, so this keeps every core busy without any shared state.
+        let concurrency = max(2, ProcessInfo.processInfo.activeProcessorCount)
         extractTask = Task.detached(priority: .userInitiated) { [weak self] in
-            var collected: [ExtractionResult] = []
-            for (i, item) in list.enumerated() {
-                if Task.isCancelled {
-                    collected.append(ExtractionResult(archive: item, status: .skipped, destination: nil, message: "Cancelled"))
-                    continue
-                }
-                await MainActor.run { [weak self] in
-                    self?.extractIndex = i
-                    self?.extractMessage = "Preparing \(item.name)…"
-                }
-                do {
-                    let dest = try extractor.extract(item) { message in
-                        Task { @MainActor [weak self] in self?.extractMessage = "\(item.name): \(message)" }
+            var collected: [ExtractionResult?] = Array(repeating: nil, count: list.count)
+            await withTaskGroup(of: (Int, ExtractionResult).self) { group in
+                var next = 0
+                func enqueue() {
+                    guard next < list.count else { return }
+                    let i = next
+                    let item = list[i]
+                    next += 1
+                    group.addTask {
+                        if Task.isCancelled {
+                            return (i, ExtractionResult(archive: item, status: .skipped, destination: nil, message: "Cancelled"))
+                        }
+                        await MainActor.run { [weak self] in self?.extractMessage = "Extracting \(item.name)…" }
+                        do {
+                            let dest = try extractor.extract(item) { message in
+                                Task { @MainActor [weak self] in self?.extractMessage = "\(item.name): \(message)" }
+                            }
+                            return (i, ExtractionResult(archive: item, status: .success, destination: dest,
+                                                        message: "Extracted to \(dest.lastPathComponent)"))
+                        } catch {
+                            return (i, ExtractionResult(archive: item, status: .failed, destination: nil,
+                                                        message: error.localizedDescription))
+                        }
                     }
-                    collected.append(ExtractionResult(archive: item, status: .success, destination: dest,
-                                                      message: "Extracted to \(dest.lastPathComponent)"))
-                } catch {
-                    collected.append(ExtractionResult(archive: item, status: .failed, destination: nil,
-                                                      message: error.localizedDescription))
+                }
+                for _ in 0..<min(concurrency, list.count) { enqueue() }
+                for await (i, result) in group {
+                    collected[i] = result
+                    let finished = collected.compactMap { $0 }.count
+                    await MainActor.run { [weak self] in self?.extractIndex = finished }
+                    enqueue()
                 }
             }
-            let done = collected
+            let done = collected.compactMap { $0 }
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.results = done

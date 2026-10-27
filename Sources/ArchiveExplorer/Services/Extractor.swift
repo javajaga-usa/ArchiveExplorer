@@ -33,8 +33,7 @@ struct Extractor {
 
     /// Returns the folder the archive was extracted into.
     func extract(_ item: ArchiveItem, progress: @escaping (String) -> Void) throws -> URL {
-        let destination = UniqueName.folder(for: item.name, in: playground)
-        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let destination = try UniqueName.createFolder(for: item.name, in: playground)
 
         do {
             switch item.kind {
@@ -60,7 +59,9 @@ struct Extractor {
     // MARK: - Format handlers
 
     private func extractWithTar(_ archive: URL, to dest: URL, progress: (String) -> Void) throws {
-        try checkEntriesAreSafe(archive)
+        // No pre-listing pass: for tar.gz/7z/rar that would decompress the whole archive
+        // twice. bsdtar already refuses entries containing ".." and strips leading "/"
+        // unless -P is given, so it is zip-slip safe on its own.
         progress("Extracting with libarchive…")
         // --no-same-owner / -p off: don't try to restore owners or odd perms.
         let r = run("/usr/bin/tar", ["-x", "--no-same-owner", "--no-same-permissions",
