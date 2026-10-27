@@ -7,3 +7,6 @@ build/
 # Built app and zips delivered alongside the source
 /Archive Explorer.app/
 /*.zip
+
+# Icon build intermediate
+/AppIcon.iconset/
