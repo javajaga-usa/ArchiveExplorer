@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>Archive Explorer</string>
+    <key>CFBundleDisplayName</key><string>Archive Explorer</string>
+    <key>CFBundleIdentifier</key><string>com.jagadeesh.ArchiveExplorer</string>
+    <key>CFBundleExecutable</key><string>ArchiveExplorer</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSSupportsAutomaticTermination</key><false/>
+    <key>NSDesktopFolderUsageDescription</key><string>Archive Explorer scans this folder for archives you choose to extract.</string>
+    <key>NSDocumentsFolderUsageDescription</key><string>Archive Explorer scans this folder for archives you choose to extract.</string>
+    <key>NSDownloadsFolderUsageDescription</key><string>Archive Explorer scans this folder for archives you choose to extract.</string>
+    <key>NSRemovableVolumesUsageDescription</key><string>Archive Explorer scans external drives for archives you choose to extract.</string>
+    <key>NSNetworkVolumesUsageDescription</key><string>Archive Explorer scans network drives for archives you choose to extract.</string>
+</dict>
+</plist>

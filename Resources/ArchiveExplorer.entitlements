@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Deliberately NOT sandboxed so the app can read and write anywhere the user can.
+         Hardened runtime is kept so the app can be notarized for distribution. -->
+    <key>com.apple.security.app-sandbox</key><false/>
+    <key>com.apple.security.files.bookmarks.app-scope</key><true/>
+    <key>com.apple.security.cs.allow-unsigned-executable-memory</key><false/>
+</dict>
+</plist>

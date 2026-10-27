@@ -1,0 +1,236 @@
+import SwiftUI
+
+/// The File Explorer screen.
+struct ContentView: View {
+    @EnvironmentObject private var viewModel: ExplorerViewModel
+    @State private var showProblems = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if viewModel.needsFullDiskAccess { fullDiskAccessBanner }
+            if viewModel.scanFolder == nil {
+                emptyState
+            } else {
+                ArchiveTable()
+            }
+            Divider()
+            statusBar
+        }
+        .toolbar { toolbarContent }
+        .searchable(text: $viewModel.searchText, placement: .toolbar, prompt: "Search name or path")
+        .sheet(isPresented: $viewModel.showResults) {
+            ExtractionResultsView().environmentObject(viewModel)
+        }
+        .sheet(isPresented: $showProblems) {
+            AccessProblemsView(problems: viewModel.problems)
+        }
+        .overlay {
+            if viewModel.isExtracting { extractionOverlay }
+        }
+    }
+
+    // MARK: - Pieces
+
+    private var emptyState: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "magnifyingglass.circle")
+                .font(.system(size: 56))
+                .foregroundStyle(.secondary)
+            Text("Choose a folder to scan for archives")
+                .font(.title2)
+            Button("Choose Scan Folder…") { viewModel.chooseScanFolder() }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+            if !viewModel.playground.recentScanFolders.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Recent").font(.caption).foregroundStyle(.secondary)
+                    ForEach(viewModel.playground.recentScanFolders, id: \.self) { url in
+                        Button {
+                            viewModel.startScan(url)
+                        } label: {
+                            Label(url.path, systemImage: "clock.arrow.circlepath")
+                                .lineLimit(1).truncationMode(.middle)
+                        }
+                        .buttonStyle(.link)
+                    }
+                }
+                .padding(.top, 12)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var fullDiskAccessBanner: some View {
+        HStack {
+            Image(systemName: "lock.shield").foregroundStyle(.orange)
+            Text("This folder is protected by macOS. Grant Full Disk Access so no file is skipped.")
+            Spacer()
+            Button("Open System Settings") { PermissionsHelper.openFullDiskAccessSettings() }
+            Button { viewModel.needsFullDiskAccess = false } label: { Image(systemName: "xmark") }
+                .buttonStyle(.plain)
+        }
+        .padding(10)
+        .background(.orange.opacity(0.12))
+    }
+
+    private var statusBar: some View {
+        HStack(spacing: 16) {
+            if viewModel.isScanning {
+                ProgressView().controlSize(.small)
+                Text("Scanning… \(viewModel.foldersVisited) folders, \(viewModel.filesChecked) files, \(viewModel.items.count) archives")
+                Button("Stop") { viewModel.cancelScan() }.controlSize(.small)
+            } else if viewModel.scanFolder != nil {
+                Text("\(viewModel.filteredItems.count) of \(viewModel.items.count) archives")
+                if !viewModel.selection.isEmpty {
+                    Text("·").foregroundStyle(.tertiary)
+                    Text("\(viewModel.selection.count) selected (\(viewModel.totalSelectedSize))")
+                }
+            }
+            if !viewModel.problems.isEmpty {
+                Button {
+                    showProblems = true
+                } label: {
+                    Label("\(viewModel.problems.count) couldn't be accessed", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer()
+            if let playground = viewModel.playground.url {
+                Button {
+                    viewModel.openPlayground()
+                } label: {
+                    Label(playground.lastPathComponent, systemImage: "tray.full")
+                }
+                .buttonStyle(.plain)
+                .help("Playground: \(playground.path)")
+            }
+        }
+        .font(.callout)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+    }
+
+    private var extractionOverlay: some View {
+        VStack(spacing: 14) {
+            ProgressView(value: Double(viewModel.extractIndex), total: Double(max(viewModel.extractTotal, 1)))
+                .frame(width: 320)
+            Text("Extracting \(viewModel.extractIndex + 1) of \(viewModel.extractTotal)")
+                .font(.headline)
+            Text(viewModel.extractMessage)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .lineLimit(1).truncationMode(.middle)
+                .frame(width: 360)
+            Button("Cancel") { viewModel.cancelExtraction() }
+        }
+        .padding(28)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+        .shadow(radius: 20)
+    }
+
+    @ToolbarContentBuilder
+    private var toolbarContent: some ToolbarContent {
+        ToolbarItemGroup(placement: .navigation) {
+            Button { viewModel.chooseScanFolder() } label: { Label("Scan Folder", systemImage: "folder") }
+                .help("Choose a folder to scan (⌘O)")
+            Button { viewModel.rescan() } label: { Label("Rescan", systemImage: "arrow.clockwise") }
+                .disabled(viewModel.scanFolder == nil || viewModel.isScanning)
+                .help("Scan the same folder again (⌘R)")
+        }
+        ToolbarItemGroup(placement: .principal) {
+            if let folder = viewModel.scanFolder {
+                Text(folder.path).font(.callout).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle).frame(maxWidth: 420)
+            }
+        }
+        ToolbarItemGroup(placement: .primaryAction) {
+            Picker("Type", selection: $viewModel.kindFilter) {
+                Text("All Types").tag(ArchiveKind?.none)
+                ForEach(viewModel.kindsPresent) { kind in
+                    Text(kind.displayName).tag(ArchiveKind?.some(kind))
+                }
+            }
+            .frame(minWidth: 130)
+            Button { viewModel.selectAll() } label: { Label("Select All", systemImage: "checklist") }
+                .disabled(viewModel.filteredItems.isEmpty)
+            Button {
+                viewModel.extractSelected()
+            } label: {
+                Label("Extract \(viewModel.selection.isEmpty ? "" : "(\(viewModel.selection.count))")",
+                      systemImage: "square.and.arrow.down.on.square")
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(viewModel.selection.isEmpty || viewModel.isExtracting)
+            .help("Extract selected archives into the Playground (⌘E)")
+        }
+    }
+}
+
+/// The multi-select table of archives.
+struct ArchiveTable: View {
+    @EnvironmentObject private var viewModel: ExplorerViewModel
+
+    var body: some View {
+        Table(viewModel.filteredItems, selection: $viewModel.selection, sortOrder: $viewModel.sortOrder) {
+            TableColumn("Name", value: \.name) { item in
+                HStack(spacing: 6) {
+                    Image(systemName: item.kind.systemImage).foregroundStyle(.secondary)
+                    Text(item.name)
+                }
+            }
+            .width(min: 180, ideal: 260)
+            TableColumn("Type", value: \.kind.displayName) { item in
+                Text(item.kind.displayName)
+            }
+            .width(min: 70, ideal: 90)
+            TableColumn("Size", value: \.size) { item in
+                Text(item.formattedSize).monospacedDigit()
+            }
+            .width(min: 70, ideal: 90)
+            TableColumn("Modified", value: \.modified) { item in
+                Text(item.modified, format: .dateTime.year().month().day().hour().minute())
+            }
+            .width(min: 120, ideal: 150)
+            TableColumn("Location", value: \.directory) { item in
+                Text(item.directory).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+        }
+        .contextMenu(forSelectionType: URL.self) { ids in
+            let targets = viewModel.items.filter { ids.contains($0.id) }
+            Button("Extract") { viewModel.extract(targets, password: nil) }
+            Button("Reveal in Finder") { targets.forEach { viewModel.reveal($0.url) } }
+        } primaryAction: { ids in
+            let targets = viewModel.items.filter { ids.contains($0.id) }
+            viewModel.extract(targets, password: nil)
+        }
+    }
+}
+
+/// Lists folders the scanner could not read.
+struct AccessProblemsView: View {
+    @Environment(\.dismiss) private var dismiss
+    let problems: [AccessProblem]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Folders that couldn't be accessed").font(.title2.bold())
+            Text("These were skipped so the scan could finish. Granting Full Disk Access usually fixes this.")
+                .foregroundStyle(.secondary)
+            List(problems) { p in
+                VStack(alignment: .leading) {
+                    Text(p.path).lineLimit(1).truncationMode(.middle)
+                    Text(p.reason).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            HStack {
+                Button("Open Full Disk Access Settings") { PermissionsHelper.openFullDiskAccessSettings() }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 560, height: 400)
+    }
+}

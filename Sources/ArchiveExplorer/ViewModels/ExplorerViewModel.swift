@@ -1,0 +1,211 @@
+import Foundation
+import SwiftUI
+import AppKit
+import Combine
+
+@MainActor
+final class ExplorerViewModel: ObservableObject {
+    // Persistent settings
+    @AppStorage("sniffSignatures") var sniffSignatures = true
+    @AppStorage("removeQuarantine") var removeQuarantine = true
+    @AppStorage("revealAfterExtract") var revealAfterExtract = false
+
+    let playground = PlaygroundStore()
+
+    // Scanning
+    @Published var scanFolder: URL?
+    @Published private(set) var items: [ArchiveItem] = []
+    @Published private(set) var problems: [AccessProblem] = []
+    @Published private(set) var isScanning = false
+    @Published private(set) var foldersVisited = 0
+    @Published private(set) var filesChecked = 0
+    @Published var needsFullDiskAccess = false
+
+    // Explorer
+    @Published var selection = Set<URL>()
+    @Published var searchText = ""
+    @Published var kindFilter: ArchiveKind? = nil
+    @Published var sortOrder = [KeyPathComparator(\ArchiveItem.name)]
+
+    // Extraction
+    @Published private(set) var isExtracting = false
+    @Published private(set) var extractIndex = 0
+    @Published private(set) var extractTotal = 0
+    @Published private(set) var extractMessage = ""
+    @Published private(set) var results: [ExtractionResult] = []
+    @Published var showResults = false
+    @Published var passwordPrompt: ArchiveItem? = nil
+
+    private let scanner = ArchiveScanner()
+    private var scanTask: Task<Void, Never>?
+    private var extractTask: Task<Void, Never>?
+    private var cancellables = Set<AnyCancellable>()
+
+    init() {
+        // Forward nested changes (Playground folder, recent folders) to views observing this model.
+        playground.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+    }
+
+    // MARK: - Derived
+
+    var filteredItems: [ArchiveItem] {
+        var list = items
+        if let kindFilter { list = list.filter { $0.kind == kindFilter } }
+        if !searchText.isEmpty {
+            list = list.filter {
+                $0.name.localizedCaseInsensitiveContains(searchText) ||
+                $0.directory.localizedCaseInsensitiveContains(searchText)
+            }
+        }
+        return list.sorted(using: sortOrder)
+    }
+
+    var kindsPresent: [ArchiveKind] {
+        Array(Set(items.map(\.kind))).sorted { $0.displayName < $1.displayName }
+    }
+
+    var selectedItems: [ArchiveItem] { items.filter { selection.contains($0.id) } }
+
+    var totalSelectedSize: String {
+        ByteCountFormatter.string(fromByteCount: selectedItems.reduce(0) { $0 + $1.size }, countStyle: .file)
+    }
+
+    // MARK: - Playground
+
+    func choosePlayground() {
+        guard let url = PlaygroundStore.pickFolder(
+            title: "Choose Archival Playground",
+            message: "All extracted archives will be placed in this folder, each in its own uniquely named subfolder.",
+            initial: playground.url) else { return }
+        guard FileManager.default.isWritableFile(atPath: url.path) else {
+            alert("That folder is read-only", "Choose a folder you can write to, such as one inside your home folder.")
+            return
+        }
+        playground.setPlayground(url)
+    }
+
+    // MARK: - Scanning
+
+    func chooseScanFolder() {
+        guard let url = PlaygroundStore.pickFolder(
+            title: "Choose Folder to Scan",
+            message: "Archive Explorer will look through this folder and every subfolder for archives.",
+            initial: scanFolder) else { return }
+        startScan(url)
+    }
+
+    func startScan(_ url: URL) {
+        scanTask?.cancel()
+        scanFolder = url
+        playground.rememberScanFolder(url)
+        items = []
+        problems = []
+        selection = []
+        foldersVisited = 0
+        filesChecked = 0
+        isScanning = true
+        needsFullDiskAccess = PermissionsHelper.isProtected(url) && !PermissionsHelper.hasFullDiskAccess()
+
+        let sniff = sniffSignatures
+        scanTask = Task { [scanner] in
+            let final = await scanner.scan(root: url, sniffSignatures: sniff) { progress in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isScanning else { return }
+                    self.items = progress.found
+                    self.problems = progress.problems
+                    self.foldersVisited = progress.foldersVisited
+                    self.filesChecked = progress.filesChecked
+                }
+            }
+            guard !Task.isCancelled else { return }
+            self.items = final.found
+            self.problems = final.problems
+            self.foldersVisited = final.foldersVisited
+            self.filesChecked = final.filesChecked
+            self.isScanning = false
+        }
+    }
+
+    func rescan() { if let scanFolder { startScan(scanFolder) } }
+
+    func cancelScan() {
+        Task { await scanner.cancel() }
+        isScanning = false
+    }
+
+    // MARK: - Selection
+
+    func selectAll() { selection = Set(filteredItems.map(\.id)) }
+    func clearSelection() { selection = [] }
+
+    // MARK: - Extraction
+
+    func extractSelected() { extract(selectedItems, password: nil) }
+
+    func extract(_ list: [ArchiveItem], password: String?) {
+        guard !list.isEmpty, let playgroundURL = playground.url, !isExtracting else { return }
+        isExtracting = true
+        extractIndex = 0
+        extractTotal = list.count
+        results = []
+        let opts = Extractor.Options(removeQuarantine: removeQuarantine, password: password)
+        let extractor = Extractor(playground: playgroundURL, options: opts)
+
+        extractTask = Task.detached(priority: .userInitiated) { [weak self] in
+            var collected: [ExtractionResult] = []
+            for (i, item) in list.enumerated() {
+                if Task.isCancelled {
+                    collected.append(ExtractionResult(archive: item, status: .skipped, destination: nil, message: "Cancelled"))
+                    continue
+                }
+                await MainActor.run { [weak self] in
+                    self?.extractIndex = i
+                    self?.extractMessage = "Preparing \(item.name)…"
+                }
+                do {
+                    let dest = try extractor.extract(item) { message in
+                        Task { @MainActor [weak self] in self?.extractMessage = "\(item.name): \(message)" }
+                    }
+                    collected.append(ExtractionResult(archive: item, status: .success, destination: dest,
+                                                      message: "Extracted to \(dest.lastPathComponent)"))
+                } catch {
+                    collected.append(ExtractionResult(archive: item, status: .failed, destination: nil,
+                                                      message: error.localizedDescription))
+                }
+            }
+            let done = collected
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.results = done
+                self.extractIndex = done.count
+                self.isExtracting = false
+                self.showResults = true
+                if self.revealAfterExtract, let first = done.first(where: { $0.status == .success })?.destination {
+                    NSWorkspace.shared.activateFileViewerSelecting([first])
+                }
+            }
+        }
+    }
+
+    func cancelExtraction() { extractTask?.cancel() }
+
+    /// Retry one failed archive with a password supplied by the user.
+    func retry(_ result: ExtractionResult, password: String) {
+        showResults = false
+        extract([result.archive], password: password)
+    }
+
+    // MARK: - Finder helpers
+
+    func reveal(_ url: URL) { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+    func openPlayground() { if let url = playground.url { NSWorkspace.shared.open(url) } }
+
+    private func alert(_ title: String, _ text: String) {
+        let a = NSAlert()
+        a.messageText = title
+        a.informativeText = text
+        a.runModal()
+    }
+}

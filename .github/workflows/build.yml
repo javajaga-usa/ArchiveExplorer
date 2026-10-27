@@ -1,0 +1,24 @@
+name: Build Archive Explorer.app
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14   # Apple Silicon runner
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode_15.4.app || true
+      - name: Build .app
+        run: |
+          chmod +x Scripts/build-app.sh
+          Scripts/build-app.sh
+      - name: Zip
+        run: cd build && ditto -c -k --keepParent "Archive Explorer.app" ArchiveExplorer-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ArchiveExplorer-arm64
+          path: build/ArchiveExplorer-arm64.zip
