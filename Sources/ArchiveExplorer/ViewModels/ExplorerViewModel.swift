@@ -25,6 +25,10 @@ final class ExplorerViewModel: ObservableObject {
     @Published var selection = Set<URL>()
     @Published var searchText = ""
     @Published var kindFilter: ArchiveKind? = nil
+    @Published var mediaOnly = false
+    @Published var mediaStatus: [URL: MediaInspector.MediaResult] = [:]
+    @Published private(set) var isInspectingMedia = false
+    private var inspectTask: Task<Void, Never>?
     @Published var sortOrder = [KeyPathComparator(\ArchiveItem.name)]
 
     // Extraction
@@ -66,6 +70,9 @@ final class ExplorerViewModel: ObservableObject {
                 $0.name.localizedCaseInsensitiveContains(searchText) ||
                 $0.directory.localizedCaseInsensitiveContains(searchText)
             }
+        }
+        if mediaOnly {
+            list = list.filter { mediaStatus[$0.url] == .contains }
         }
         return list.sorted(using: sortOrder)
     }
@@ -115,6 +122,9 @@ final class ExplorerViewModel: ObservableObject {
         items = []
         problems = []
         selection = []
+        mediaStatus = [:]
+        inspectTask?.cancel()
+        isInspectingMedia = false
         foldersVisited = 0
         filesChecked = 0
         isScanning = true
@@ -137,6 +147,7 @@ final class ExplorerViewModel: ObservableObject {
             self.foldersVisited = final.foldersVisited
             self.filesChecked = final.filesChecked
             self.isScanning = false
+            if self.mediaOnly { self.inspectMedia() }
         }
     }
 
@@ -146,6 +157,44 @@ final class ExplorerViewModel: ObservableObject {
         scanner.cancel()
         isScanning = false
     }
+
+    // MARK: - Media inspection
+
+    func setMediaOnly(_ on: Bool) {
+        mediaOnly = on
+        if on { inspectMedia() }
+    }
+
+    /// Lists each archive's contents in the background (parallel) and records
+    /// whether it holds media. Results are cached, so this runs once per archive.
+    func inspectMedia() {
+        let pending = items.filter { mediaStatus[$0.url] == nil }
+        guard !pending.isEmpty else { return }
+        inspectTask?.cancel()
+        isInspectingMedia = true
+        let workers = max(2, ProcessInfo.processInfo.activeProcessorCount)
+        inspectTask = Task.detached(priority: .utility) { [weak self] in
+            await withTaskGroup(of: (URL, MediaInspector.MediaResult).self) { group in
+                var next = 0
+                func enqueue() {
+                    guard next < pending.count, !Task.isCancelled else { return }
+                    let item = pending[next]; next += 1
+                    group.addTask { (item.url, MediaInspector.inspect(item)) }
+                }
+                for _ in 0..<min(workers, pending.count) { enqueue() }
+                for await (url, result) in group {
+                    // A rescan cancels this task and clears the cache; drop stale results.
+                    if Task.isCancelled { continue }
+                    await MainActor.run { [weak self] in self?.mediaStatus[url] = result }
+                    enqueue()
+                }
+            }
+            if Task.isCancelled { return }
+            await MainActor.run { [weak self] in self?.isInspectingMedia = false }
+        }
+    }
+
+    var mediaCount: Int { items.filter { mediaStatus[$0.url] == .contains }.count }
 
     // MARK: - Selection
 

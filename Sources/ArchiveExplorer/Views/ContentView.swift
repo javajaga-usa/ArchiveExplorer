@@ -86,6 +86,13 @@ struct ContentView: View {
                     Text("\(viewModel.selection.count) selected (\(viewModel.totalSelectedSize))")
                 }
             }
+            if viewModel.isInspectingMedia {
+                ProgressView().controlSize(.small)
+                Text("Checking archive contents for media…")
+            } else if viewModel.mediaOnly {
+                Text("·").foregroundStyle(.tertiary)
+                Text("\(viewModel.mediaCount) with media")
+            }
             if !viewModel.problems.isEmpty {
                 Button {
                     showProblems = true
@@ -154,6 +161,12 @@ struct ContentView: View {
             }
         }
         ToolbarItemGroup(placement: .primaryAction) {
+            Toggle(isOn: Binding(get: { viewModel.mediaOnly },
+                                 set: { viewModel.setMediaOnly($0) })) {
+                Label("Media only", systemImage: "photo.on.rectangle.angled")
+            }
+            .toggleStyle(.button)
+            .help("Show only archives that contain photos, video or audio (code and setup archives are hidden)")
             Picker("Type", selection: $viewModel.kindFilter) {
                 Text("All Types").tag(ArchiveKind?.none)
                 ForEach(viewModel.kindsPresent) { kind in
