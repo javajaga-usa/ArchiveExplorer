@@ -16,6 +16,8 @@ struct Extractor {
         var password: String? = nil
         /// The user's own saved passwords, tried in order when an archive is encrypted.
         var passwordCandidates: [String] = []
+        /// When true, keep only media files (images/video/audio) in the output folder.
+        var mediaFilesOnly = false
     }
 
     enum ExtractError: LocalizedError {
@@ -62,6 +64,10 @@ struct Extractor {
                 }
                 do {
                     try extractOnce(item, to: destination, password: candidate, progress: progress)
+                    if options.mediaFilesOnly {
+                        progress("Keeping media files only…")
+                        pruneToMedia(destination)
+                    }
                     PermissionsHelper.normalize(extractedAt: destination, removeQuarantine: options.removeQuarantine)
                     return destination
                 } catch ExtractError.passwordRequired {
@@ -189,6 +195,29 @@ struct Extractor {
     private func tarPassphrase(_ password: String?) -> String {
         if let password, !password.isEmpty { return password }
         return "\u{7F}archiveexplorer-no-password"
+    }
+
+    /// Deletes every non-media file under `root`, then removes the folders left empty.
+    private func pruneToMedia(_ root: URL) {
+        let fm = FileManager.default
+        guard let e = fm.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey],
+                                    options: [], errorHandler: { _, _ in true }) else { return }
+        var dirs: [URL] = []
+        for case let u as URL in e {
+            let isFile = (try? u.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) ?? false
+            if isFile {
+                if !MediaInspector.hasExtension(u.lastPathComponent, in: MediaInspector.mediaExtensions) {
+                    try? fm.removeItem(at: u)
+                }
+            } else {
+                dirs.append(u)
+            }
+        }
+        for dir in dirs.sorted(by: { $0.pathComponents.count > $1.pathComponents.count }) {
+            if ((try? fm.contentsOfDirectory(atPath: dir.path))?.isEmpty) == true {
+                try? fm.removeItem(at: dir)
+            }
+        }
     }
 
     private func emptyFolder(_ url: URL) {

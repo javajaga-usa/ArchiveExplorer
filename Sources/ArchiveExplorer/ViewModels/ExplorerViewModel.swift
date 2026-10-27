@@ -9,6 +9,8 @@ final class ExplorerViewModel: ObservableObject {
     @AppStorage("sniffSignatures") var sniffSignatures = true
     @AppStorage("removeQuarantine") var removeQuarantine = true
     @AppStorage("revealAfterExtract") var revealAfterExtract = false
+    @AppStorage("mediaFilesOnly") var mediaFilesOnly = false
+    @AppStorage("writeManifest") var writeManifest = false
 
     let playground = PlaygroundStore()
 
@@ -38,6 +40,7 @@ final class ExplorerViewModel: ObservableObject {
     @Published private(set) var extractMessage = ""
     @Published private(set) var results: [ExtractionResult] = []
     @Published var showResults = false
+    @Published var lastManifest: URL? = nil
     @Published var passwordPrompt: ArchiveItem? = nil
 
     // The user's own passwords to try on encrypted archives. Kept in memory for the
@@ -212,7 +215,8 @@ final class ExplorerViewModel: ObservableObject {
         extractTotal = list.count
         results = []
         let opts = Extractor.Options(removeQuarantine: removeQuarantine, password: password,
-                                     passwordCandidates: password == nil ? passwordCandidates : [])
+                                     passwordCandidates: password == nil ? passwordCandidates : [],
+                                     mediaFilesOnly: mediaFilesOnly)
         let extractor = Extractor(playground: playgroundURL, options: opts)
 
         // Run up to one extraction per CPU core at a time. Each archive is a separate
@@ -259,6 +263,11 @@ final class ExplorerViewModel: ObservableObject {
                 self.extractIndex = done.count
                 self.isExtracting = false
                 self.showResults = true
+                if self.writeManifest, let pg = self.playground.url {
+                    if done.contains(where: { $0.status == .success }) {
+                        self.lastManifest = ManifestWriter.write(results: done, playground: pg)
+                    }
+                }
                 if self.revealAfterExtract, let first = done.first(where: { $0.status == .success })?.destination {
                     NSWorkspace.shared.activateFileViewerSelecting([first])
                 }

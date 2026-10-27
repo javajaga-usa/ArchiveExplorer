@@ -14,6 +14,8 @@ struct SettingsView: View {
                     Button("Change…") { viewModel.choosePlayground() }
                 }
                 Toggle("Reveal in Finder when extraction finishes", isOn: viewModel.$revealAfterExtract)
+                Toggle("Extract media files only (skip non-media)", isOn: viewModel.$mediaFilesOnly)
+                Toggle("Write a manifest (ninaivu-manifest-*.json) after each run", isOn: viewModel.$writeManifest)
             }
             Section("Scanning") {
                 Toggle("Detect archives by file contents, not only by extension", isOn: viewModel.$sniffSignatures)
