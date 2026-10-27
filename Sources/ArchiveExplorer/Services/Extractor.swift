@@ -92,8 +92,36 @@ struct Extractor {
             try extractSingleFileCompressor(item, to: dest, progress: progress)
         case .zip, .jar:
             try extractZip(item.url, to: dest, password: password, progress: progress)
+        case .rar, .sevenZip:
+            try extractRarOr7z(item.url, to: dest, password: password, progress: progress)
         default:
             try extractWithTar(item.url, to: dest, password: password, progress: progress)
+        }
+    }
+
+    /// RAR and 7z: libarchive reads unencrypted ones (and some RAR) quickly, so try it
+    /// first. If it fails — which for an encrypted 7z/RAR it will, since libarchive can't
+    /// decrypt them — hand off to an external tool (unar / 7zz) with the same password.
+    private func extractRarOr7z(_ archive: URL, to dest: URL, password: String?,
+                                progress: (String) -> Void) throws {
+        do {
+            try extractWithTar(archive, to: dest, password: password, progress: progress)
+            return
+        } catch let tarError {
+            guard let tool = ExternalArchiveTool.available else {
+                // No helper installed: surface the "install The Unarchiver / 7-Zip" guidance.
+                throw tarError
+            }
+            emptyFolder(dest)   // tar may have written a partial file before failing
+            progress("Extracting with \(tool.name)…")
+            switch ExternalArchiveTool.extract(tool, archive: archive, to: dest, password: password) {
+            case .extracted:
+                return
+            case .needsPassword:
+                throw ExtractError.passwordRequired   // the candidate loop tries the next password
+            case .failed(let message):
+                throw ExtractError.toolFailed(message)
+            }
         }
     }
 
@@ -231,7 +259,8 @@ struct Extractor {
         // libarchive can't decrypt 7z or RAR at all; trying more passwords won't help.
         if err.contains("encrypt"), err.contains("not supported") || err.contains("unsupported") {
             return ExtractError.toolFailed("This archive uses encryption macOS's built-in tools can't open "
-                                           + "(encrypted 7z/RAR). Open it with The Unarchiver or 7-Zip instead.")
+                                           + "(encrypted 7z/RAR). Install The Unarchiver (`brew install unar`) or "
+                                           + "7-Zip (`brew install sevenzip`) and Archive Explorer will use it automatically.")
         }
         if err.contains("incorrect password") || err.contains("wrong password")
             || err.contains("passphrase") || err.contains("encrypt")
