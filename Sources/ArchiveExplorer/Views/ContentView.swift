@@ -96,14 +96,23 @@ struct ContentView: View {
                 .buttonStyle(.plain)
             }
             Spacer()
-            if let playground = viewModel.playground.url {
-                Button {
-                    viewModel.openPlayground()
-                } label: {
-                    Label(playground.lastPathComponent, systemImage: "tray.full")
+            if viewModel.scanFolder != nil, !viewModel.filteredItems.isEmpty {
+                if viewModel.selection.count == viewModel.filteredItems.count {
+                    Button("Deselect All") { viewModel.clearSelection() }.controlSize(.small)
+                } else {
+                    Button("Select All") { viewModel.selectAll() }.controlSize(.small)
                 }
-                .buttonStyle(.plain)
-                .help("Playground: \(playground.path)")
+            }
+            if let playground = viewModel.playground.url {
+                Menu {
+                    Button("Open in Finder") { viewModel.openPlayground() }
+                    Button("Change Playground…") { viewModel.choosePlayground() }
+                } label: {
+                    Label("Playground: \(playground.lastPathComponent)", systemImage: "tray.full")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Playground: \(playground.path)\nExtracted archives go here. Local or network folders both work.")
             }
         }
         .font(.callout)

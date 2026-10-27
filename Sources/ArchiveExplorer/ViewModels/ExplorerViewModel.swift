@@ -79,10 +79,14 @@ final class ExplorerViewModel: ObservableObject {
             title: "Choose Archival Playground",
             message: "All extracted archives will be placed in this folder, each in its own uniquely named subfolder.",
             initial: playground.url) else { return }
-        guard FileManager.default.isWritableFile(atPath: url.path) else {
-            alert("That folder is read-only", "Choose a folder you can write to, such as one inside your home folder.")
+        // Probe with a real write: isWritableFile is unreliable on network (SMB/AFP) volumes.
+        let probe = url.appendingPathComponent(".archiveexplorer-write-test-\(UniqueName.randomCode())")
+        guard FileManager.default.createFile(atPath: probe.path, contents: Data()) else {
+            alert("That folder can't be written to",
+                  "Choose a folder you have write access to. Local and network folders both work, as long as the volume is mounted and writable.")
             return
         }
+        try? FileManager.default.removeItem(at: probe)
         playground.setPlayground(url)
     }
 

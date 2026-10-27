@@ -23,20 +23,29 @@ final class ArchiveScanner: @unchecked Sendable {
               onUpdate: @escaping @Sendable (Progress) -> Void) async -> Progress {
         state.reset()
 
-        // Work units: the root itself (files only) plus each immediate subfolder (deep).
-        var units: [(url: URL, deep: Bool)] = [(root, false)]
-        let fm = FileManager.default
-        if let top = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isPackageKey],
-                                                 options: [.skipsHiddenFiles]) {
-            for u in top {
-                let v = try? u.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
-                if v?.isDirectory == true && v?.isPackage != true { units.append((u, true)) }
-            }
-        } else {
-            state.add(problem: AccessProblem(path: root.path, reason: "Folder could not be opened."))
-        }
-
         let workers = max(2, ProcessInfo.processInfo.activeProcessorCount)
+
+        // Work units: shallow units (files only) for the top few levels, deep units below.
+        // Splitting up to three levels down keeps every core busy even when one subfolder
+        // holds most of the tree.
+        var units: [(url: URL, deep: Bool)] = []
+        var frontier = [root]
+        for level in 0..<3 {
+            var nextFrontier: [URL] = []
+            for folder in frontier {
+                units.append((folder, false))
+                guard let children = Self.subfolders(of: folder) else {
+                    if level == 0 {
+                        state.add(problem: AccessProblem(path: root.path, reason: "Folder could not be opened."))
+                    }
+                    continue
+                }
+                nextFrontier.append(contentsOf: children)
+            }
+            frontier = nextFrontier
+            if frontier.count >= workers * 4 { break }
+        }
+        units.append(contentsOf: frontier.map { ($0, true) })
         let state = self.state
         await withTaskGroup(of: Void.self) { group in
             var next = 0
@@ -58,27 +67,25 @@ final class ArchiveScanner: @unchecked Sendable {
 
     // MARK: - Worker
 
+    /// Walks one work unit with BSD `fts` and no per-entry stat (FTS_NOSTAT): directory
+    /// type comes from the directory listing itself, and only files whose name matches an
+    /// archive type (or extension-less files, when sniffing) are stat'ed.
     private static func walk(_ folder: URL, deep: Bool, sniff: Bool, state: ScanState,
                              onUpdate: @escaping @Sendable (Progress) -> Void) {
-        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .fileSizeKey,
-                                         .contentModificationDateKey, .isPackageKey]
-        var options: FileManager.DirectoryEnumerationOptions = [.skipsHiddenFiles]
-        if !deep { options.insert(.skipsSubdirectoryDescendants) }
-
-        guard let enumerator = FileManager.default.enumerator(
-            at: folder, includingPropertiesForKeys: Array(keys), options: options,
-            errorHandler: { url, error in
-                state.add(problem: AccessProblem(path: url.path, reason: error.localizedDescription))
-                return true
-            }) else {
+        guard let rootPath = strdup(folder.path) else { return }
+        defer { free(rootPath) }
+        var paths: [UnsafeMutablePointer<CChar>?] = [rootPath, nil]
+        guard let fts = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR | FTS_NOSTAT, nil) else {
             state.add(problem: AccessProblem(path: folder.path, reason: "Folder could not be opened."))
             return
         }
+        defer { fts_close(fts) }
 
         var localFound: [ArchiveItem] = []
-        var folders = deep ? 1 : 0
+        var folders = 1   // this unit's own folder; subfolders of a shallow unit count themselves
         var files = 0
         var lastFlush = Date()
+        var sinceCheck = 0
 
         func flush() {
             state.merge(found: localFound, folders: folders, files: files)
@@ -87,38 +94,80 @@ final class ArchiveScanner: @unchecked Sendable {
             onUpdate(state.snapshot())
         }
 
-        for case let url as URL in enumerator {
-            if state.cancelled { break }
-            guard let values = try? url.resourceValues(forKeys: keys) else { continue }
-
-            if values.isDirectory == true {
-                folders += 1
-                if values.isPackage == true {
-                    enumerator.skipDescendants()
-                    if let kind = ArchiveKind.kind(forFileName: url.lastPathComponent) {
-                        localFound.append(ArchiveItem(url: url, kind: kind, size: folderSize(url),
-                                                      modified: values.contentModificationDate ?? .distantPast))
-                    }
+        while let entry = fts_read(fts) {
+            sinceCheck += 1
+            if sinceCheck >= 256 {
+                sinceCheck = 0
+                if state.cancelled { break }
+                if Date().timeIntervalSince(lastFlush) > 0.2 {
+                    lastFlush = Date()
+                    flush()
                 }
-                continue
             }
-            guard values.isRegularFile == true else { continue }
-            files += 1
+            let level = Int(entry.pointee.fts_level)
+            let info = Int32(entry.pointee.fts_info)
+            if info == FTS_DP { continue }   // post-order visit of a directory
+            let path = String(cString: entry.pointee.fts_path)
+            let name = (path as NSString).lastPathComponent
 
-            var kind = ArchiveKind.kind(forFileName: url.lastPathComponent)
-            if kind == nil, sniff, url.pathExtension.isEmpty, (values.fileSize ?? 0) > 0 {
-                kind = sniffKind(url)
-            }
-            if let kind {
-                localFound.append(ArchiveItem(url: url, kind: kind, size: Int64(values.fileSize ?? 0),
-                                              modified: values.contentModificationDate ?? .distantPast))
-            }
-            if Date().timeIntervalSince(lastFlush) > 0.2 {
-                lastFlush = Date()
-                flush()
+            switch info {
+            case FTS_DNR, FTS_ERR:
+                state.add(problem: AccessProblem(path: path, reason: String(cString: strerror(entry.pointee.fts_errno))))
+            case FTS_D:
+                guard level > 0 else { continue }
+                if name.hasPrefix(".") || isFinderHidden(entry.pointee.fts_path) { fts_set(fts, entry, FTS_SKIP); continue }
+                if !(name as NSString).pathExtension.isEmpty,
+                   (try? URL(fileURLWithPath: path).resourceValues(forKeys: [.isPackageKey]).isPackage) == true {
+                    // Bundles (.app, .photoslibrary…) are leaves; some are archives themselves.
+                    fts_set(fts, entry, FTS_SKIP)
+                    if deep { folders += 1 }
+                    if let kind = ArchiveKind.kind(forFileName: name) {
+                        let url = URL(fileURLWithPath: path, isDirectory: true)
+                        let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                        localFound.append(ArchiveItem(url: url, kind: kind, size: folderSize(url),
+                                                      modified: modified ?? .distantPast))
+                    }
+                    continue
+                }
+                // Shallow units leave subfolders to their own work units.
+                if deep { folders += 1 } else { fts_set(fts, entry, FTS_SKIP) }
+            default:
+                if name.hasPrefix(".") { continue }
+                var kind = ArchiveKind.kind(forFileName: name)
+                let mightSniff = kind == nil && sniff && (name as NSString).pathExtension.isEmpty
+                guard kind != nil || mightSniff else { files += 1; continue }
+
+                var st = stat()
+                guard lstat(entry.pointee.fts_path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG,
+                      st.st_flags & UInt32(UF_HIDDEN) == 0 else { continue }
+                files += 1
+                let url = URL(fileURLWithPath: path, isDirectory: false)
+                if kind == nil, st.st_size > 0 { kind = sniffKind(url) }
+                if let kind {
+                    let modified = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec)
+                                        + TimeInterval(st.st_mtimespec.tv_nsec) / 1_000_000_000)
+                    localFound.append(ArchiveItem(url: url, kind: kind, size: Int64(st.st_size), modified: modified))
+                }
             }
         }
         flush()
+    }
+
+    /// Matches FileManager's `.skipsHiddenFiles`, which also skips items flagged hidden in Finder.
+    private static func isFinderHidden(_ path: UnsafePointer<CChar>) -> Bool {
+        var st = stat()
+        return lstat(path, &st) == 0 && st.st_flags & UInt32(UF_HIDDEN) != 0
+    }
+
+    /// Immediate, non-hidden, non-package subfolders; nil when the folder can't be read.
+    private static func subfolders(of folder: URL) -> [URL]? {
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey]
+        guard let items = try? FileManager.default.contentsOfDirectory(
+            at: folder, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { return nil }
+        return items.filter {
+            let v = try? $0.resourceValues(forKeys: Set(keys))
+            return v?.isDirectory == true && v?.isPackage != true
+        }
     }
 
     private static func sniffKind(_ url: URL) -> ArchiveKind? {

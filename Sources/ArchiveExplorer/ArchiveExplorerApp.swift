@@ -24,6 +24,11 @@ struct ArchiveExplorerApp: App {
                 Button("Extract Selected") { viewModel.extractSelected() }
                     .keyboardShortcut("e", modifiers: .command)
                     .disabled(viewModel.selection.isEmpty || viewModel.isExtracting)
+                Divider()
+                Button("Change Playground Folder…") { viewModel.choosePlayground() }
+                    .keyboardShortcut("p", modifiers: [.command, .shift])
+                Button("Open Playground in Finder") { viewModel.openPlayground() }
+                    .disabled(viewModel.playground.url == nil)
             }
         }
 
