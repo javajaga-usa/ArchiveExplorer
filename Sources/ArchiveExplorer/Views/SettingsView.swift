@@ -18,6 +18,18 @@ struct SettingsView: View {
             Section("Scanning") {
                 Toggle("Detect archives by file contents, not only by extension", isOn: viewModel.$sniffSignatures)
             }
+            Section("Passwords for encrypted archives") {
+                Text("Enter passwords you already know, one per line. When an archive is encrypted, each is tried in order. Nothing is guessed, and these are kept only for this session, never saved to disk.")
+                    .font(.caption).foregroundStyle(.secondary)
+                TextEditor(text: $viewModel.savedPasswords)
+                    .font(.system(.body, design: .monospaced))
+                    .frame(height: 90)
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
+                if !viewModel.passwordCandidates.isEmpty {
+                    Text("\(viewModel.passwordCandidates.count) password\(viewModel.passwordCandidates.count == 1 ? "" : "s") ready to try.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
             Section("Permissions") {
                 Toggle("Remove quarantine flag from extracted files", isOn: viewModel.$removeQuarantine)
                 HStack {

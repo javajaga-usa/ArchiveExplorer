@@ -4,25 +4,34 @@ import Foundation
 ///
 /// Strategy: macOS ships `bsdtar` (built on libarchive) which reads zip, rar,
 /// 7z, tar + every compressor, iso9660, cpio, xar, ar, cab, lha and warc.
-/// Disk images go through `hdiutil`. Password-protected zips use `unzip`.
-/// Nothing needs to be installed on the user's Mac.
+/// Disk images go through `hdiutil`. Nothing needs to be installed on the Mac.
+///
+/// Passwords: the user supplies them. When an archive is encrypted, each candidate
+/// password the user provided is tried in turn (the explicit one from the retry
+/// prompt, otherwise the saved "my passwords" list). Nothing is guessed or generated.
 struct Extractor {
     struct Options {
         var removeQuarantine = true
+        /// A single password from the retry prompt. When set, only this one is tried.
         var password: String? = nil
+        /// The user's own saved passwords, tried in order when an archive is encrypted.
+        var passwordCandidates: [String] = []
     }
 
     enum ExtractError: LocalizedError {
         case toolFailed(String)
         case unsafeEntry(String)
         case passwordRequired
+        case wrongPassword(tried: Int)
         case cancelled
 
         var errorDescription: String? {
             switch self {
             case .toolFailed(let s): return s
             case .unsafeEntry(let e): return "Archive contains an unsafe path: \(e)"
-            case .passwordRequired: return "This archive is password protected."
+            case .passwordRequired: return "This archive is password protected. Enter the password to extract it."
+            case .wrongPassword(let n):
+                return "Password protected. \(n) saved password\(n == 1 ? "" : "s") didn't work; enter the right one."
             case .cancelled: return "Cancelled."
             }
         }
@@ -35,66 +44,100 @@ struct Extractor {
     func extract(_ item: ArchiveItem, progress: @escaping (String) -> Void) throws -> URL {
         let destination = try UniqueName.createFolder(for: item.name, in: playground)
 
-        do {
-            switch item.kind {
-            case .dmg:
-                try extractDiskImage(item.url, to: destination, progress: progress)
-            case .gzip, .bzip2, .xz, .zstd, .lzma, .lz4:
-                try extractSingleFileCompressor(item, to: destination, progress: progress)
-            case .zip, .jar:
-                try extractZip(item.url, to: destination, progress: progress)
-            default:
-                try extractWithTar(item.url, to: destination, progress: progress)
-            }
-        } catch {
-            // Leave nothing half-written behind.
-            try? FileManager.default.removeItem(at: destination)
-            throw error
+        // Build the list of passwords to try. nil means "no password".
+        var candidates: [String?]
+        if let explicit = options.password, !explicit.isEmpty {
+            candidates = [explicit]
+        } else {
+            candidates = [nil] + options.passwordCandidates.map { Optional($0) }
         }
 
-        PermissionsHelper.normalize(extractedAt: destination, removeQuarantine: options.removeQuarantine)
-        return destination
+        var wrongTried = 0
+        do {
+            for (index, candidate) in candidates.enumerated() {
+                if index > 0 {
+                    // Clear whatever a failed encrypted attempt may have left.
+                    emptyFolder(destination)
+                    if candidate != nil { progress("Trying saved password \(index) of \(candidates.count - 1)…") }
+                }
+                do {
+                    try extractOnce(item, to: destination, password: candidate, progress: progress)
+                    PermissionsHelper.normalize(extractedAt: destination, removeQuarantine: options.removeQuarantine)
+                    return destination
+                } catch ExtractError.passwordRequired {
+                    if candidate != nil { wrongTried += 1 }
+                    continue  // try the next candidate
+                }
+            }
+            // Every candidate was rejected as the wrong password.
+            throw wrongTried > 0 ? ExtractError.wrongPassword(tried: wrongTried) : ExtractError.passwordRequired
+        } catch {
+            try? FileManager.default.removeItem(at: destination)   // leave nothing half-written
+            throw error
+        }
+    }
+
+    private func extractOnce(_ item: ArchiveItem, to dest: URL, password: String?,
+                             progress: (String) -> Void) throws {
+        switch item.kind {
+        case .dmg:
+            try extractDiskImage(item.url, to: dest, password: password, progress: progress)
+        case .gzip, .bzip2, .xz, .zstd, .lzma, .lz4:
+            try extractSingleFileCompressor(item, to: dest, progress: progress)
+        case .zip, .jar:
+            try extractZip(item.url, to: dest, password: password, progress: progress)
+        default:
+            try extractWithTar(item.url, to: dest, password: password, progress: progress)
+        }
     }
 
     // MARK: - Format handlers
 
-    private func extractWithTar(_ archive: URL, to dest: URL, progress: (String) -> Void) throws {
-        // No pre-listing pass: for tar.gz/7z/rar that would decompress the whole archive
-        // twice. bsdtar already refuses entries containing ".." and strips leading "/"
-        // unless -P is given, so it is zip-slip safe on its own.
+    private func extractWithTar(_ archive: URL, to dest: URL, password: String?,
+                                progress: (String) -> Void) throws {
         progress("Extracting with libarchive…")
-        // --no-same-owner / -p off: don't try to restore owners or odd perms.
         let r = run("/usr/bin/tar", ["-x", "--no-same-owner", "--no-same-permissions",
+                                     "--passphrase", tarPassphrase(password),
                                      "-f", archive.path, "-C", dest.path])
-        guard r.status == 0 else {
-            throw interpret(r, fallback: "tar exited with status \(r.status)")
-        }
+        guard r.status == 0 else { throw interpret(r, fallback: "tar exited with status \(r.status)") }
     }
 
-    private func extractZip(_ archive: URL, to dest: URL, progress: (String) -> Void) throws {
-        try checkEntriesAreSafe(archive)
-        if let password = options.password, !password.isEmpty {
+    private func extractZip(_ archive: URL, to dest: URL, password: String?,
+                            progress: (String) -> Void) throws {
+        if let password, !password.isEmpty {
             progress("Extracting encrypted ZIP…")
+            // bsdtar reads both classic ZipCrypto and AES zips; unzip only knows ZipCrypto.
+            let t = run("/usr/bin/tar", ["-x", "--no-same-owner", "--no-same-permissions",
+                                         "--passphrase", password, "-f", archive.path, "-C", dest.path])
+            if t.status == 0 { return }
+            let tarError = interpret(t, fallback: "tar exited with status \(t.status)")
+            if case ExtractError.passwordRequired = tarError { throw tarError }
+            emptyFolder(dest)
             let r = run("/usr/bin/unzip", ["-o", "-q", "-P", password, archive.path, "-d", dest.path])
+            // unzip -q prints nothing for a bad password; status 82 means exactly that.
+            if r.status == 82 { throw ExtractError.passwordRequired }
             guard r.status == 0 else { throw interpret(r, fallback: "unzip exited with status \(r.status)") }
             return
         }
         progress("Extracting ZIP…")
-        // ditto preserves Finder metadata, resource forks and Unicode names best.
         var r = run("/usr/bin/ditto", ["-x", "-k", archive.path, dest.path])
         if r.status != 0 {
-            // Fall back to libarchive for zipx / unusual compression methods.
+            let e = r.stderr.lowercased()
+            if e.contains("decompress") || e.contains("passphrase") || e.contains("password") {
+                throw ExtractError.passwordRequired
+            }
             r = run("/usr/bin/tar", ["-x", "--no-same-owner", "--no-same-permissions",
+                                     "--passphrase", tarPassphrase(nil),
                                      "-f", archive.path, "-C", dest.path])
         }
         guard r.status == 0 else { throw interpret(r, fallback: "ZIP extraction failed") }
     }
 
-    private func extractSingleFileCompressor(_ item: ArchiveItem, to dest: URL, progress: (String) -> Void) throws {
-        // A .gz may really be a .tar.gz with an odd name; let tar try first.
+    private func extractSingleFileCompressor(_ item: ArchiveItem, to dest: URL,
+                                             progress: (String) -> Void) throws {
         let list = run("/usr/bin/tar", ["-tf", item.url.path])
         if list.status == 0, !list.stdout.isEmpty {
-            try extractWithTar(item.url, to: dest, progress: progress)
+            try extractWithTar(item.url, to: dest, password: nil, progress: progress)
             return
         }
         progress("Decompressing…")
@@ -114,16 +157,18 @@ struct Extractor {
         guard r.status == 0 else { throw interpret(r, fallback: "Decompression failed") }
     }
 
-    private func extractDiskImage(_ image: URL, to dest: URL, progress: (String) -> Void) throws {
+    private func extractDiskImage(_ image: URL, to dest: URL, password: String?,
+                                  progress: (String) -> Void) throws {
         progress("Attaching disk image…")
         let mountPoint = FileManager.default.temporaryDirectory
             .appendingPathComponent("archiveexplorer-\(UUID().uuidString)", isDirectory: true)
         var args = ["attach", image.path, "-nobrowse", "-readonly", "-noverify",
                     "-noautoopen", "-mountpoint", mountPoint.path]
-        if options.password != nil { args.append("-stdinpass") }
-        let attach = run("/usr/bin/hdiutil", args, stdin: options.password)
+        if let password, !password.isEmpty { args.append("-stdinpass") }
+        let attach = run("/usr/bin/hdiutil", args, stdin: (password?.isEmpty == false) ? password : nil)
         guard attach.status == 0 else {
-            if attach.stderr.lowercased().contains("authentication") || attach.stderr.lowercased().contains("password") {
+            let e = attach.stderr.lowercased()
+            if e.contains("authentication") || e.contains("password") || e.contains("passphrase") {
                 throw ExtractError.passwordRequired
             }
             throw interpret(attach, fallback: "hdiutil could not attach the image")
@@ -135,29 +180,33 @@ struct Extractor {
         guard copy.status == 0 else { throw interpret(copy, fallback: "Copy from disk image failed") }
     }
 
-    // MARK: - Safety
+    // MARK: - Helpers
 
-    /// Rejects entries that would escape the destination (zip-slip).
-    private func checkEntriesAreSafe(_ archive: URL) throws {
-        let r = run("/usr/bin/tar", ["-tf", archive.path])
-        guard r.status == 0 else {
-            if r.stderr.lowercased().contains("encrypt") || r.stderr.lowercased().contains("password") {
-                if options.password == nil { throw ExtractError.passwordRequired }
-                return
-            }
-            return // listing failed for another reason; extraction will report it
-        }
-        for line in r.stdout.split(separator: "\n") {
-            let entry = String(line)
-            if entry.hasPrefix("/") || entry.split(separator: "/").contains("..") {
-                throw ExtractError.unsafeEntry(entry)
-            }
-        }
+    /// bsdtar with no --passphrase prompts for one on an encrypted entry and, with no
+    /// terminal attached, retries thousands of times (seconds per try for AES). A
+    /// placeholder that is never a real password makes it fail at once instead;
+    /// unencrypted archives ignore it.
+    private func tarPassphrase(_ password: String?) -> String {
+        if let password, !password.isEmpty { return password }
+        return "\u{7F}archiveexplorer-no-password"
+    }
+
+    private func emptyFolder(_ url: URL) {
+        let fm = FileManager.default
+        let kids = (try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)) ?? []
+        for k in kids { try? fm.removeItem(at: k) }
     }
 
     private func interpret(_ r: ProcessResult, fallback: String) -> Error {
         let err = r.stderr.lowercased()
-        if err.contains("encrypt") || err.contains("password") || err.contains("incorrect password") {
+        // libarchive can't decrypt 7z or RAR at all; trying more passwords won't help.
+        if err.contains("encrypt"), err.contains("not supported") || err.contains("unsupported") {
+            return ExtractError.toolFailed("This archive uses encryption macOS's built-in tools can't open "
+                                           + "(encrypted 7z/RAR). Open it with The Unarchiver or 7-Zip instead.")
+        }
+        if err.contains("incorrect password") || err.contains("wrong password")
+            || err.contains("passphrase") || err.contains("encrypt")
+            || err.contains("password") {
             return ExtractError.passwordRequired
         }
         let trimmed = r.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -185,6 +234,8 @@ struct Extractor {
             p.standardInput = inPipe
             inPipe.fileHandleForWriting.write(Data((stdin + "\n").utf8))
             try? inPipe.fileHandleForWriting.close()
+        } else {
+            p.standardInput = FileHandle.nullDevice   // never let a tool wait on a passphrase prompt
         }
         do { try p.run() } catch {
             return ProcessResult(status: -1, stdout: "", stderr: error.localizedDescription)

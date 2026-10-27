@@ -3,3 +3,7 @@ build/
 *.xcodeproj
 .swiftpm/
 .DS_Store
+
+# Built app and zips delivered alongside the source
+/Archive Explorer.app/
+/*.zip

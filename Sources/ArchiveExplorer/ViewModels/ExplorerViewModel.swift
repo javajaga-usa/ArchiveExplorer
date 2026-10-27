@@ -36,6 +36,14 @@ final class ExplorerViewModel: ObservableObject {
     @Published var showResults = false
     @Published var passwordPrompt: ArchiveItem? = nil
 
+    // The user's own passwords to try on encrypted archives. Kept in memory for the
+    // session only; never written to disk, so no plaintext passwords are stored.
+    @Published var savedPasswords: String = ""
+    var passwordCandidates: [String] {
+        savedPasswords.split(whereSeparator: \.isNewline).map(String.init)
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
     private let scanner = ArchiveScanner()
     private var scanTask: Task<Void, Never>?
     private var extractTask: Task<Void, Never>?
@@ -154,7 +162,8 @@ final class ExplorerViewModel: ObservableObject {
         extractIndex = 0
         extractTotal = list.count
         results = []
-        let opts = Extractor.Options(removeQuarantine: removeQuarantine, password: password)
+        let opts = Extractor.Options(removeQuarantine: removeQuarantine, password: password,
+                                     passwordCandidates: password == nil ? passwordCandidates : [])
         let extractor = Extractor(playground: playgroundURL, options: opts)
 
         // Run up to one extraction per CPU core at a time. Each archive is a separate
