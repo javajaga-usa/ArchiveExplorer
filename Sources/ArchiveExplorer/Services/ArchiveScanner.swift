@@ -61,6 +61,7 @@ final class ArchiveScanner: @unchecked Sendable {
         }
 
         var final = state.snapshot()
+        final.found = MultiPart.group(final.found)
         final.found.sort { $0.url.path.localizedStandardCompare($1.url.path) == .orderedAscending }
         return final
     }
@@ -91,7 +92,9 @@ final class ArchiveScanner: @unchecked Sendable {
             state.merge(found: localFound, folders: folders, files: files)
             localFound.removeAll(keepingCapacity: true)
             folders = 0; files = 0
-            onUpdate(state.snapshot())
+            var snap = state.snapshot()
+            snap.found = MultiPart.group(snap.found)
+            onUpdate(snap)
         }
 
         while let entry = fts_read(fts) {
@@ -115,7 +118,7 @@ final class ArchiveScanner: @unchecked Sendable {
                 state.add(problem: AccessProblem(path: path, reason: String(cString: strerror(entry.pointee.fts_errno))))
             case FTS_D:
                 guard level > 0 else { continue }
-                if name.hasPrefix(".") || isFinderHidden(entry.pointee.fts_path) { fts_set(fts, entry, FTS_SKIP); continue }
+                if isSkippedFolderName(name) { fts_set(fts, entry, FTS_SKIP); continue }
                 if !(name as NSString).pathExtension.isEmpty,
                    (try? URL(fileURLWithPath: path).resourceValues(forKeys: [.isPackageKey]).isPackage) == true {
                     // Bundles (.app, .photoslibrary…) are leaves; some are archives themselves.
@@ -132,17 +135,30 @@ final class ArchiveScanner: @unchecked Sendable {
                 // Shallow units leave subfolders to their own work units.
                 if deep { folders += 1 } else { fts_set(fts, entry, FTS_SKIP) }
             default:
-                if name.hasPrefix(".") { continue }
+                if name.hasPrefix("._") { continue }   // AppleDouble metadata, never a real archive
                 var kind = ArchiveKind.kind(forFileName: name)
+                // Volumes of split archives (.r00, .z01, .001) have no archive extension.
+                let volume = kind == nil ? MultiPart.volume(forFileName: name) : nil
+                let isExtraVolume = volume != nil && MultiPart.isExtraVolumeName(name)
                 let mightSniff = kind == nil && sniff && (name as NSString).pathExtension.isEmpty
-                guard kind != nil || mightSniff else { files += 1; continue }
+                guard kind != nil || mightSniff || isExtraVolume else { files += 1; continue }
 
                 var st = stat()
-                guard lstat(entry.pointee.fts_path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG,
-                      st.st_flags & UInt32(UF_HIDDEN) == 0 else { continue }
+                guard lstat(entry.pointee.fts_path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
                 files += 1
                 let url = URL(fileURLWithPath: path, isDirectory: false)
-                if kind == nil, st.st_size > 0 { kind = sniffKind(url) }
+                if isExtraVolume, let volume {
+                    switch volume.scheme {
+                    case .rarOld: kind = .rar
+                    case .zipSplit: kind = .zip
+                    case .numbered:
+                        // Only the first volume is opened to identify the set; later ones
+                        // take the head's kind when grouped.
+                        kind = MultiPart.kindForNumbered(name)
+                            ?? (volume.index == 1 ? (st.st_size > 0 ? sniffKind(url) : nil) : .sevenZip)
+                    case .rarPart: break
+                    }
+                } else if kind == nil, st.st_size > 0 { kind = sniffKind(url) }
                 if let kind {
                     let modified = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec)
                                         + TimeInterval(st.st_mtimespec.tv_nsec) / 1_000_000_000)
@@ -153,18 +169,23 @@ final class ArchiveScanner: @unchecked Sendable {
         flush()
     }
 
-    /// Matches FileManager's `.skipsHiddenFiles`, which also skips items flagged hidden in Finder.
-    private static func isFinderHidden(_ path: UnsafePointer<CChar>) -> Bool {
-        var st = stat()
-        return lstat(path, &st) == 0 && st.st_flags & UInt32(UF_HIDDEN) != 0
-    }
+    /// Hidden folders are scanned (people do keep archives in them), except well-known
+    /// system, version-control and dependency folders that never hold user archives.
+    static let skippedFolderNames: Set<String> = [
+        ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd", ".DocumentRevisions-V100",
+        ".TemporaryItems", ".DS_Store", ".git", ".svn", ".hg", ".build", ".swiftpm",
+        ".gradle", ".npm", ".cache", ".venv", "node_modules", "__pycache__",
+    ]
 
-    /// Immediate, non-hidden, non-package subfolders; nil when the folder can't be read.
+    static func isSkippedFolderName(_ name: String) -> Bool { skippedFolderNames.contains(name) }
+
+    /// Immediate, non-package subfolders (minus the skipped names); nil when the folder can't be read.
     private static func subfolders(of folder: URL) -> [URL]? {
         let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey]
         guard let items = try? FileManager.default.contentsOfDirectory(
-            at: folder, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { return nil }
+            at: folder, includingPropertiesForKeys: keys, options: []) else { return nil }
         return items.filter {
+            if isSkippedFolderName($0.lastPathComponent) { return false }
             let v = try? $0.resourceValues(forKeys: Set(keys))
             return v?.isDirectory == true && v?.isPackage != true
         }

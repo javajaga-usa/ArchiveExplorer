@@ -2,7 +2,7 @@ import Foundation
 
 /// Every archive family the app can detect and extract.
 enum ArchiveKind: String, CaseIterable, Identifiable, Codable {
-    case zip, rar, sevenZip, tar, tarGz, tarBz2, tarXz, tarZst, gzip, bzip2, xz, zstd
+    case zip, rar, sevenZip, tar, tarGz, tarBz2, tarXz, tarZst, tarLz4, gzip, bzip2, xz, zstd
     case iso, dmg, cpio, xar, pkg, lzma, lz4, ar, cab, lha, warc, jar
 
     var id: String { rawValue }
@@ -17,6 +17,7 @@ enum ArchiveKind: String, CaseIterable, Identifiable, Codable {
         case .tarBz2: return "TAR.BZ2"
         case .tarXz: return "TAR.XZ"
         case .tarZst: return "TAR.ZST"
+        case .tarLz4: return "TAR.LZ4"
         case .gzip: return "GZIP"
         case .bzip2: return "BZIP2"
         case .xz: return "XZ"
@@ -51,7 +52,7 @@ enum ArchiveKind: String, CaseIterable, Identifiable, Codable {
         ("tar.bz2", .tarBz2), ("tbz", .tarBz2), ("tbz2", .tarBz2),
         ("tar.xz", .tarXz), ("txz", .tarXz),
         ("tar.zst", .tarZst), ("tzst", .tarZst),
-        ("tar.lz4", .tar), ("tar.lzma", .tar),
+        ("tar.lz4", .tarLz4), ("tlz4", .tarLz4), ("tar.lzma", .tar),
         ("zip", .zip), ("zipx", .zip), ("ipa", .zip), ("apk", .zip),
         ("jar", .jar), ("war", .jar), ("ear", .jar),
         ("rar", .rar),
@@ -63,7 +64,8 @@ enum ArchiveKind: String, CaseIterable, Identifiable, Codable {
         ("dmg", .dmg), ("sparseimage", .dmg), ("sparsebundle", .dmg),
         ("cpio", .cpio),
         ("xar", .xar), ("pkg", .pkg), ("mpkg", .pkg),
-        ("a", .ar), ("deb", .ar),
+        // `.a` (static libraries) is deliberately not listed: they are build output, not archives.
+        ("deb", .ar),
         ("cab", .cab), ("lha", .lha), ("lzh", .lha),
         ("warc", .warc),
     ]

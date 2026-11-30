@@ -9,6 +9,7 @@ struct ExtractionResultsView: View {
 
     private var succeeded: Int { viewModel.results.filter { $0.status == .success }.count }
     private var failed: Int { viewModel.results.filter { $0.status == .failed }.count }
+    private var other: Int { viewModel.results.count - succeeded - failed }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -18,7 +19,7 @@ struct ExtractionResultsView: View {
                     .font(.title)
                 VStack(alignment: .leading) {
                     Text(failed == 0 ? "All done" : "Finished with problems").font(.title2.bold())
-                    Text("\(succeeded) extracted, \(failed) failed")
+                    Text("\(succeeded) extracted, \(failed) failed" + (other > 0 ? ", \(other) skipped" : ""))
                         .foregroundStyle(.secondary)
                 }
             }
@@ -74,7 +75,9 @@ struct ExtractionResultsView: View {
         switch status {
         case .success: return "checkmark.circle.fill"
         case .failed: return "xmark.circle.fill"
-        case .skipped: return "minus.circle"
+        case .skipped, .alreadyExtracted: return "minus.circle"
+        case .cancelled: return "stop.circle"
+        case .noMedia: return "photo.badge.exclamationmark"
         }
     }
 
@@ -82,7 +85,7 @@ struct ExtractionResultsView: View {
         switch status {
         case .success: return .green
         case .failed: return .red
-        case .skipped: return .secondary
+        case .skipped, .alreadyExtracted, .cancelled, .noMedia: return .secondary
         }
     }
 }

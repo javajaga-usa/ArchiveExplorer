@@ -51,6 +51,43 @@ final class PlaygroundStore: ObservableObject {
         return panel.runModal() == .OK ? panel.url : nil
     }
 
+    // MARK: - Health checks
+
+    /// Why the Playground can't be used right now, or nil when it is fine. The folder
+    /// must already exist (it is never re-created, so an unplugged drive or unmounted
+    /// share can't silently turn into an empty local folder under /Volumes) and must
+    /// accept a real write (isWritableFile is unreliable on SMB/AFP volumes).
+    static func problem(with url: URL) -> String? {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else {
+            return "The Playground folder “\(url.lastPathComponent)” can't be found at \(url.path). "
+                + "If it is on an external or network drive, reconnect the drive, or choose another Playground."
+        }
+        guard isDir.boolValue else { return "\(url.path) is not a folder. Choose another Playground." }
+        let probe = url.appendingPathComponent(".archiveexplorer-write-test-\(UniqueName.randomCode())")
+        guard FileManager.default.createFile(atPath: probe.path, contents: Data()) else {
+            return "The Playground folder at \(url.path) can't be written to. Check that the drive is mounted "
+                + "read-write and that you have permission, or choose another Playground."
+        }
+        try? FileManager.default.removeItem(at: probe)
+        return nil
+    }
+
+    /// True when the folder is on a network volume (SMB, AFP, NFS…).
+    static func isNetworkVolume(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.volumeIsLocalKey]))?.volumeIsLocal == false
+    }
+
+    /// Free bytes on the Playground's volume. "Important usage" counts purgeable space
+    /// on APFS; network volumes don't report it, so plain available capacity is the fallback.
+    static func availableSpace(_ url: URL) -> Int64? {
+        let v = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey,
+                                                  .volumeAvailableCapacityKey])
+        if let important = v?.volumeAvailableCapacityForImportantUsage, important > 0 { return important }
+        if let plain = v?.volumeAvailableCapacity { return Int64(plain) }
+        return nil
+    }
+
     // MARK: - Bookmarks
 
     private static func bookmark(for url: URL) -> Data? {

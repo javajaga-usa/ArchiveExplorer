@@ -8,6 +8,6 @@ let package = Package(
         .executableTarget(
             name: "ArchiveExplorer",
             path: "Sources/ArchiveExplorer"
-        )
+        ),
     ]
 )

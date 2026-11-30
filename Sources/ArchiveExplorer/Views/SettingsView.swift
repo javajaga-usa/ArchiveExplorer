@@ -15,10 +15,13 @@ struct SettingsView: View {
                 }
                 Toggle("Reveal in Finder when extraction finishes", isOn: viewModel.$revealAfterExtract)
                 Toggle("Extract media files only (skip non-media)", isOn: viewModel.$mediaFilesOnly)
-                Toggle("Write a manifest (ninaivu-manifest-*.json) after each run", isOn: viewModel.$writeManifest)
+                Toggle("Write manifests (ninaivu-manifest-*.json per run, .ninaivu.json per folder)", isOn: viewModel.$writeManifest)
+                Toggle("Skip archives already extracted into this Playground", isOn: viewModel.$skipAlreadyExtracted)
+                Toggle("Extract archives found inside archives (up to 3 levels)", isOn: viewModel.$extractNested)
             }
             Section("Scanning") {
                 Toggle("Detect archives by file contents, not only by extension", isOn: viewModel.$sniffSignatures)
+                Toggle("Media only: include archives that can't be inspected (encrypted, disk images)", isOn: viewModel.$includeUninspectable)
             }
             Section("Passwords for encrypted archives") {
                 Text("Enter passwords you already know, one per line. When an archive is encrypted, each is tried in order. Nothing is guessed, and these are kept only for this session, never saved to disk.")

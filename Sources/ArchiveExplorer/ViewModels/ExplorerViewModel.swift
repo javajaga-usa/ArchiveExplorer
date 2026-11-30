@@ -11,6 +11,11 @@ final class ExplorerViewModel: ObservableObject {
     @AppStorage("revealAfterExtract") var revealAfterExtract = false
     @AppStorage("mediaFilesOnly") var mediaFilesOnly = true
     @AppStorage("writeManifest") var writeManifest = true
+    @AppStorage("skipAlreadyExtracted") var skipAlreadyExtracted = true
+    @AppStorage("extractNested") var extractNested = false
+    /// In the Media-only view, also list archives whose contents can't be inspected
+    /// (encrypted, disk images), so they aren't silently hidden.
+    @AppStorage("includeUninspectable") var includeUninspectable = true
 
     let playground = PlaygroundStore()
 
@@ -40,7 +45,10 @@ final class ExplorerViewModel: ObservableObject {
     @Published private(set) var isExtracting = false
     @Published private(set) var extractIndex = 0
     @Published private(set) var extractTotal = 0
-    @Published private(set) var extractMessage = ""
+    /// Archives being extracted right now, with their latest status line.
+    @Published private(set) var running: [RunningExtraction] = []
+    /// Archives the Playground index says were already extracted (for the badge).
+    @Published private(set) var alreadyExtracted: Set<URL> = []
     @Published private(set) var results: [ExtractionResult] = []
     @Published var showResults = false
     @Published var lastManifest: URL? = nil
@@ -57,6 +65,8 @@ final class ExplorerViewModel: ObservableObject {
     private let scanner = ArchiveScanner()
     private var scanTask: Task<Void, Never>?
     private var extractTask: Task<Void, Never>?
+    private var registry: ProcessRegistry?
+    private var index: ExtractionIndex?
     private var cancellables = Set<AnyCancellable>()
 
     init() {
@@ -65,6 +75,24 @@ final class ExplorerViewModel: ObservableObject {
         playground.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
+        // Items hidden by a filter change must not stay selected (and get extracted).
+        Publishers.Merge3($searchText.map { _ in () }, $kindFilter.map { _ in () }, $mediaOnly.map { _ in () })
+            .debounce(for: .milliseconds(150), scheduler: RunLoop.main)
+            .sink { [weak self] in self?.pruneSelection() }
+            .store(in: &cancellables)
+        if let url = playground.url { index = ExtractionIndex(playground: url) }
+        // @AppStorage inside an ObservableObject doesn't publish; settings such as
+        // "include archives that can't be inspected" change the list, so forward them.
+        NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+    }
+
+    struct RunningExtraction: Identifiable, Equatable {
+        let id: URL
+        let name: String
+        var message: String
     }
 
     // MARK: - Derived
@@ -79,7 +107,14 @@ final class ExplorerViewModel: ObservableObject {
             }
         }
         if mediaOnly {
-            list = list.filter { mediaStatus[$0.url] == .contains }
+            let includeUnknown = includeUninspectable
+            list = list.filter {
+                switch mediaStatus[$0.url] {
+                case .contains: return true
+                case .unknown: return includeUnknown
+                default: return false
+                }
+            }
         }
         return list.sorted(using: sortOrder)
     }
@@ -88,7 +123,15 @@ final class ExplorerViewModel: ObservableObject {
         Array(Set(items.map(\.kind))).sorted { $0.displayName < $1.displayName }
     }
 
-    var selectedItems: [ArchiveItem] { items.filter { selection.contains($0.id) } }
+    /// Only what is selected *and visible*: a filter never lets hidden items be extracted.
+    var selectedItems: [ArchiveItem] { filteredItems.filter { selection.contains($0.id) } }
+
+    func pruneSelection() {
+        guard !selection.isEmpty else { return }
+        let visible = Set(filteredItems.map(\.id))
+        let pruned = selection.intersection(visible)
+        if pruned != selection { selection = pruned }
+    }
 
     var totalSelectedSize: String {
         ByteCountFormatter.string(fromByteCount: selectedItems.reduce(0) { $0 + $1.size }, countStyle: .file)
@@ -110,6 +153,18 @@ final class ExplorerViewModel: ObservableObject {
         }
         try? FileManager.default.removeItem(at: probe)
         playground.setPlayground(url)
+        index = ExtractionIndex(playground: url)
+        refreshAlreadyExtracted()
+    }
+
+    /// Re-reads which listed archives the index says are already extracted.
+    func refreshAlreadyExtracted() {
+        guard let index else { alreadyExtracted = []; return }
+        let list = items
+        Task.detached(priority: .utility) { [weak self] in
+            let done = Set(list.filter { index.destination(for: $0) != nil }.map(\.url))
+            await MainActor.run { [weak self] in self?.alreadyExtracted = done }
+        }
     }
 
     // MARK: - Scanning
@@ -154,6 +209,7 @@ final class ExplorerViewModel: ObservableObject {
             self.foldersVisited = final.foldersVisited
             self.filesChecked = final.filesChecked
             self.isScanning = false
+            self.refreshAlreadyExtracted()
             if self.mediaOnly { self.inspectMedia() }
         }
     }
@@ -215,18 +271,31 @@ final class ExplorerViewModel: ObservableObject {
 
     func extract(_ list: [ArchiveItem], password: String?) {
         guard !list.isEmpty, let playgroundURL = playground.url, !isExtracting else { return }
+        // The Playground may be on a drive that is no longer connected.
+        if let problem = PlaygroundStore.problem(with: playgroundURL) {
+            playgroundUnavailable(problem)
+            return
+        }
+        if index?.playground != playgroundURL { index = ExtractionIndex(playground: playgroundURL) }
         isExtracting = true
         extractIndex = 0
         extractTotal = list.count
         results = []
+        running = []
         let opts = Extractor.Options(removeQuarantine: removeQuarantine, password: password,
                                      passwordCandidates: password == nil ? passwordCandidates : [],
-                                     mediaFilesOnly: mediaFilesOnly)
-        let extractor = Extractor(playground: playgroundURL, options: opts)
+                                     mediaFilesOnly: mediaFilesOnly,
+                                     skipAlreadyExtracted: skipAlreadyExtracted && password == nil,
+                                     extractNested: extractNested,
+                                     writeFolderManifest: writeManifest)
+        let registry = ProcessRegistry()
+        self.registry = registry
+        let extractor = Extractor(playground: playgroundURL, options: opts, registry: registry, index: index)
 
-        // Run up to one extraction per CPU core at a time. Each archive is a separate
-        // process, so this keeps every core busy without any shared state.
-        let concurrency = max(2, ProcessInfo.processInfo.activeProcessorCount)
+        // One extraction per CPU core locally; network volumes choke on many parallel
+        // writers, so at most 3 there.
+        let cores = max(2, ProcessInfo.processInfo.activeProcessorCount)
+        let concurrency = PlaygroundStore.isNetworkVolume(playgroundURL) ? min(3, cores) : cores
         extractTask = Task.detached(priority: .userInitiated) { [weak self] in
             var collected: [ExtractionResult?] = Array(repeating: nil, count: list.count)
             await withTaskGroup(of: (Int, ExtractionResult).self) { group in
@@ -237,20 +306,15 @@ final class ExplorerViewModel: ObservableObject {
                     let item = list[i]
                     next += 1
                     group.addTask {
-                        if Task.isCancelled {
-                            return (i, ExtractionResult(archive: item, status: .skipped, destination: nil, message: "Cancelled"))
+                        if registry.isCancelled {
+                            return (i, ExtractionResult(archive: item, status: .cancelled, destination: nil, message: "Cancelled"))
                         }
-                        await MainActor.run { [weak self] in self?.extractMessage = "Extracting \(item.name)…" }
-                        do {
-                            let dest = try extractor.extract(item) { message in
-                                Task { @MainActor [weak self] in self?.extractMessage = "\(item.name): \(message)" }
-                            }
-                            return (i, ExtractionResult(archive: item, status: .success, destination: dest,
-                                                        message: "Extracted to \(dest.lastPathComponent)"))
-                        } catch {
-                            return (i, ExtractionResult(archive: item, status: .failed, destination: nil,
-                                                        message: error.localizedDescription))
+                        await MainActor.run { [weak self] in self?.setRunning(item, "Starting…") }
+                        let result = Self.runOne(extractor, item) { message in
+                            Task { @MainActor [weak self] in self?.setRunning(item, message) }
                         }
+                        await MainActor.run { [weak self] in self?.running.removeAll { $0.id == item.url } }
+                        return (i, result)
                     }
                 }
                 for _ in 0..<min(concurrency, list.count) { enqueue() }
@@ -266,8 +330,11 @@ final class ExplorerViewModel: ObservableObject {
                 guard let self else { return }
                 self.results = done
                 self.extractIndex = done.count
+                self.running = []
                 self.isExtracting = false
+                self.registry = nil
                 self.showResults = true
+                self.refreshAlreadyExtracted()
                 if self.writeManifest, let pg = self.playground.url {
                     if done.contains(where: { $0.status == .success }) {
                         self.lastManifest = ManifestWriter.write(results: done, playground: pg)
@@ -276,11 +343,63 @@ final class ExplorerViewModel: ObservableObject {
                 if self.revealAfterExtract, let first = done.first(where: { $0.status == .success })?.destination {
                     NSWorkspace.shared.activateFileViewerSelecting([first])
                 }
+                // A drive unplugged mid-run shows up as failures; explain it once.
+                if done.contains(where: { $0.status == .failed }), let pgURL = self.playground.url,
+                   let problem = PlaygroundStore.problem(with: pgURL) {
+                    self.playgroundUnavailable(problem)
+                }
             }
         }
     }
 
-    func cancelExtraction() { extractTask?.cancel() }
+    /// Extracts one archive and turns the outcome into a result row.
+    nonisolated static func runOne(_ extractor: Extractor, _ item: ArchiveItem,
+                                   progress: @escaping (String) -> Void) -> ExtractionResult {
+        do {
+            let dest = try extractor.extract(item, progress: progress)
+            return ExtractionResult(archive: item, status: .success, destination: dest,
+                                    message: "Extracted to \(dest.lastPathComponent)")
+        } catch Extractor.ExtractError.cancelled {
+            return ExtractionResult(archive: item, status: .cancelled, destination: nil, message: "Cancelled")
+        } catch Extractor.ExtractError.noMedia {
+            return ExtractionResult(archive: item, status: .noMedia, destination: nil,
+                                    message: Extractor.ExtractError.noMedia.localizedDescription)
+        } catch Extractor.ExtractError.alreadyExtracted(let url) {
+            return ExtractionResult(archive: item, status: .alreadyExtracted, destination: url,
+                                    message: "Already extracted to \(url.lastPathComponent) (skipped)")
+        } catch let e as Extractor.ExtractError {
+            if case .notEnoughSpace = e {
+                return ExtractionResult(archive: item, status: .skipped, destination: nil, message: e.localizedDescription)
+            }
+            return ExtractionResult(archive: item, status: .failed, destination: nil, message: e.localizedDescription)
+        } catch {
+            return ExtractionResult(archive: item, status: .failed, destination: nil, message: error.localizedDescription)
+        }
+    }
+
+    private func setRunning(_ item: ArchiveItem, _ message: String) {
+        if let i = running.firstIndex(where: { $0.id == item.url }) {
+            running[i].message = message
+        } else {
+            running.append(RunningExtraction(id: item.url, name: item.name, message: message))
+        }
+    }
+
+    /// Stops every running tool, removes half-written folders (the Extractor does that
+    /// as each one fails) and marks the rest Cancelled.
+    func cancelExtraction() {
+        registry?.cancelAll()
+        extractTask?.cancel()
+    }
+
+    private func playgroundUnavailable(_ problem: String) {
+        let a = NSAlert()
+        a.messageText = "The Playground isn't available"
+        a.informativeText = problem
+        a.addButton(withTitle: "Change Playground…")
+        a.addButton(withTitle: "Cancel")
+        if a.runModal() == .alertFirstButtonReturn { choosePlayground() }
+    }
 
     /// Retry one failed archive with a password supplied by the user.
     func retry(_ result: ExtractionResult, password: String) {

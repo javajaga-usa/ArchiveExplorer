@@ -1,0 +1,15 @@
+Archive Explorer bundles the 7-Zip command-line program (7zz).
+
+7-Zip
+Copyright (C) 1999-2026 Igor Pavlov.
+https://www.7-zip.org
+
+7-Zip is free software. Most of the code is licensed under the GNU Lesser General
+Public License (LGPL) version 2.1 or later; some parts are under the BSD 3-clause
+license; the unRAR code is under the GNU LGPL with the "unRAR license restriction":
+the unRAR sources may not be used to develop a RAR (WinRAR) compatible archiver.
+
+7zz is shipped unmodified as a separate executable and is invoked as an external
+process. Its source code is available at https://www.7-zip.org/download.html and
+https://github.com/ip7z/7zip. The full license text is at
+https://www.7-zip.org/license.txt.

@@ -1,6 +1,17 @@
 import SwiftUI
 
+/// Entry point. `ArchiveExplorer --self-test` runs the built-in test suite and exits
+/// (XCTest and Swift Testing's macros aren't available with only the Command Line Tools).
 @main
+enum Entry {
+    static func main() {
+        if CommandLine.arguments.contains("--self-test") {
+            exit(SelfTest.run() ? 0 : 1)
+        }
+        ArchiveExplorerApp.main()
+    }
+}
+
 struct ArchiveExplorerApp: App {
     @StateObject private var viewModel = ExplorerViewModel()
 
@@ -23,7 +34,7 @@ struct ArchiveExplorerApp: App {
                     .keyboardShortcut("a", modifiers: .command)
                 Button("Extract Selected") { viewModel.extractSelected() }
                     .keyboardShortcut("e", modifiers: .command)
-                    .disabled(viewModel.selection.isEmpty || viewModel.isExtracting)
+                    .disabled(viewModel.selectedItems.isEmpty || viewModel.isExtracting)
                 Divider()
                 Button("Change Playground Folder…") { viewModel.choosePlayground() }
                     .keyboardShortcut("p", modifiers: [.command, .shift])

@@ -83,7 +83,7 @@ struct ContentView: View {
                 Text("\(viewModel.filteredItems.count) of \(viewModel.items.count) archives")
                 if !viewModel.selection.isEmpty {
                     Text("·").foregroundStyle(.tertiary)
-                    Text("\(viewModel.selection.count) selected (\(viewModel.totalSelectedSize))")
+                    Text("\(viewModel.selectedItems.count) selected (\(viewModel.totalSelectedSize))")
                 }
             }
             if viewModel.isInspectingMedia {
@@ -104,7 +104,7 @@ struct ContentView: View {
             }
             Spacer()
             if viewModel.scanFolder != nil, !viewModel.filteredItems.isEmpty {
-                if viewModel.selection.count == viewModel.filteredItems.count {
+                if viewModel.selectedItems.count == viewModel.filteredItems.count {
                     Button("Deselect All") { viewModel.clearSelection() }.controlSize(.small)
                 } else {
                     Button("Select All") { viewModel.selectAll() }.controlSize(.small)
@@ -133,11 +133,21 @@ struct ContentView: View {
                 .frame(width: 320)
             Text("Extracted \(viewModel.extractIndex) of \(viewModel.extractTotal) (parallel)")
                 .font(.headline)
-            Text(viewModel.extractMessage)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .lineLimit(1).truncationMode(.middle)
-                .frame(width: 360)
+            // One line per archive being extracted right now.
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(viewModel.running) { job in
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.mini)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(job.name).font(.callout).lineLimit(1).truncationMode(.middle)
+                            Text(job.message).font(.caption).foregroundStyle(.secondary)
+                                .lineLimit(1).truncationMode(.middle)
+                        }
+                    }
+                }
+            }
+            .frame(width: 380, alignment: .leading)
+            .frame(maxHeight: 260)
             Button("Cancel") { viewModel.cancelExtraction() }
         }
         .padding(28)
@@ -166,7 +176,8 @@ struct ContentView: View {
                 Label("Media only", systemImage: "photo.on.rectangle.angled")
             }
             .toggleStyle(.button)
-            .help("Show only archives that contain photos, video or audio (code and setup archives are hidden)")
+            .help("Show only archives that contain photos, video or audio (code and setup archives are hidden). "
+                  + "Archives that can't be inspected are shown with a “Can't tell” badge unless turned off in Settings.")
             Picker("Type", selection: $viewModel.kindFilter) {
                 Text("All Types").tag(ArchiveKind?.none)
                 ForEach(viewModel.kindsPresent) { kind in
@@ -179,11 +190,11 @@ struct ContentView: View {
             Button {
                 viewModel.extractSelected()
             } label: {
-                Label("Extract \(viewModel.selection.isEmpty ? "" : "(\(viewModel.selection.count))")",
+                Label("Extract \(viewModel.selectedItems.isEmpty ? "" : "(\(viewModel.selectedItems.count))")",
                       systemImage: "square.and.arrow.down.on.square")
             }
             .buttonStyle(.borderedProminent)
-            .disabled(viewModel.selection.isEmpty || viewModel.isExtracting)
+            .disabled(viewModel.selectedItems.isEmpty || viewModel.isExtracting)
             .help("Extract selected archives into the Playground (⌘E)")
         }
     }
@@ -199,9 +210,26 @@ struct ArchiveTable: View {
                 HStack(spacing: 6) {
                     Image(systemName: item.kind.systemImage).foregroundStyle(.secondary)
                     Text(item.name)
+                    if item.isMultiPart {
+                        Badge(text: item.partsLabel, color: .blue)
+                    }
                 }
             }
             .width(min: 180, ideal: 260)
+            TableColumn("Status") { item in
+                HStack(spacing: 4) {
+                    if viewModel.alreadyExtracted.contains(item.url) {
+                        Badge(text: "Already extracted", color: .green)
+                    }
+                    switch viewModel.mediaStatus[item.url] {
+                    case .contains: Badge(text: "Media", color: .purple)
+                    case .unknown(let why): Badge(text: "Can't tell (encrypted/disk image)", color: .orange).help(why)
+                    case .none?: Badge(text: "Not media", color: .gray)
+                    case nil: EmptyView()
+                    }
+                }
+            }
+            .width(min: 90, ideal: 170)
             TableColumn("Type", value: \.kind.displayName) { item in
                 Text(item.kind.displayName)
             }
@@ -220,11 +248,11 @@ struct ArchiveTable: View {
             }
         }
         .contextMenu(forSelectionType: URL.self) { ids in
-            let targets = viewModel.items.filter { ids.contains($0.id) }
+            let targets = viewModel.filteredItems.filter { ids.contains($0.id) }
             Button("Extract") { viewModel.extract(targets, password: nil) }
             Button("Reveal in Finder") { targets.forEach { viewModel.reveal($0.url) } }
         } primaryAction: { ids in
-            let targets = viewModel.items.filter { ids.contains($0.id) }
+            let targets = viewModel.filteredItems.filter { ids.contains($0.id) }
             viewModel.extract(targets, password: nil)
         }
     }
@@ -254,5 +282,19 @@ struct AccessProblemsView: View {
         }
         .padding(20)
         .frame(width: 560, height: 400)
+    }
+}
+
+/// Small coloured capsule label used in the table.
+struct Badge: View {
+    let text: String
+    let color: Color
+    var body: some View {
+        Text(text)
+            .font(.caption2.weight(.medium))
+            .padding(.horizontal, 6).padding(.vertical, 1)
+            .background(color.opacity(0.15), in: Capsule())
+            .foregroundStyle(color)
+            .lineLimit(1)
     }
 }

@@ -34,7 +34,7 @@ enum ManifestWriter {
             return Manifest.Archive(
                 sourceArchive: r.archive.url.path,
                 sourceKind: r.archive.kind.displayName,
-                status: String(describing: r.status),
+                status: r.status.rawValue,
                 destination: r.destination?.path,
                 message: r.message,
                 files: files)
@@ -53,7 +53,36 @@ enum ManifestWriter {
         do { try data.write(to: url, options: .atomic); return url } catch { return nil }
     }
 
-    private static func collectFiles(in root: URL) -> [Manifest.File] {
+    // MARK: - Per-folder manifest
+
+    static let folderManifestName = ".ninaivu.json"
+
+    struct FolderManifest: Codable {
+        let sourceArchive: String
+        let sourceParts: [String]
+        let sourceKind: String
+        let sourceSize: Int64
+        let extractedAt: Date
+        let mediaOnly: Bool
+        let files: [Manifest.File]
+    }
+
+    /// Writes `.ninaivu.json` into an extracted folder: where it came from and what it holds.
+    @discardableResult
+    static func writeFolderManifest(for item: ArchiveItem, destination: URL, mediaOnly: Bool) -> URL? {
+        let manifest = FolderManifest(sourceArchive: item.url.path, sourceParts: item.parts.map(\.path),
+                                      sourceKind: item.kind.displayName, sourceSize: item.size,
+                                      extractedAt: Date(), mediaOnly: mediaOnly,
+                                      files: collectFiles(in: destination))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(manifest) else { return nil }
+        let url = destination.appendingPathComponent(folderManifestName)
+        do { try data.write(to: url, options: .atomic); return url } catch { return nil }
+    }
+
+    static func collectFiles(in root: URL) -> [Manifest.File] {
         let fm = FileManager.default
         var out: [Manifest.File] = []
         let base = root.path.hasSuffix("/") ? root.path : root.path + "/"
@@ -61,7 +90,7 @@ enum ManifestWriter {
                                     options: [], errorHandler: { _, _ in true }) else { return out }
         for case let u as URL in e {
             let v = try? u.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-            guard v?.isRegularFile == true else { continue }
+            guard v?.isRegularFile == true, u.lastPathComponent != folderManifestName else { continue }
             let rel = u.path.hasPrefix(base) ? String(u.path.dropFirst(base.count)) : u.lastPathComponent
             out.append(Manifest.File(
                 path: rel,
