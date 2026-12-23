@@ -103,6 +103,16 @@ enum MultiPart {
             }
             let head = members[0]
             if head.vol.scheme == .numbered && head.vol.index != 1 { continue }
+            // Old-style RAR and split ZIP volumes are numbered 0, 1, 2… with no gaps. A gap
+            // means the "volumes" are unrelated files that only look like them (e.g.
+            // `game.zip` next to a `game.z64` ROM): list the head on its own.
+            if head.vol.scheme == .rarOld || head.vol.scheme == .zipSplit {
+                let contiguous = members.enumerated().allSatisfy { $0.element.vol.index == $0.offset }
+                if !contiguous {
+                    if head.vol.index == 0 { out.append(head.item) }
+                    continue
+                }
+            }
             let total = members.reduce(Int64(0)) { $0 + $1.item.size }
             let newest = members.map(\.item.modified).max() ?? head.item.modified
             out.append(ArchiveItem(url: head.item.url, kind: head.item.kind, size: total,

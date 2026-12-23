@@ -103,12 +103,19 @@ enum ExternalArchiveTool {
 
         let r = ProcessRunner.run(tool.path, args, registry: registry)
         if r.cancelled { return .cancelled }
+        let text = (r.stdout + "\n" + r.stderr).lowercased()
         switch tool.kind {
-        case .sevenZip: if r.status == 0 { return .extracted }   // 7zz exits 2 on any error
-        case .unar: if dirHasFiles(dest) { return .extracted }   // unar exits 0 even on a wrong password
+        case .sevenZip:
+            // 7zz: 0 = OK, 1 = warnings only (non-fatal, files were written), 2+ = error.
+            if r.status == 0 || (r.status == 1 && dirHasFiles(dest)) { return .extracted }
+        case .unar:
+            // unar can exit 0 after a wrong password or a truncated archive, so files
+            // appearing isn't enough: the run must also be free of failure messages.
+            let failed = text.contains("failed") || text.contains("error") || text.contains("password")
+                || text.contains("decrunching") || text.contains("truncated")
+            if r.status == 0, !failed, dirHasFiles(dest) { return .extracted }
         }
 
-        let text = (r.stdout + "\n" + r.stderr).lowercased()
         // unar: "requires a password", or "parsing failed / decrunching" on a wrong one.
         // 7zz: "Wrong password" / "Cannot open encrypted archive".
         if text.contains("password") || text.contains("encrypted") || text.contains("parsing failed")
@@ -151,12 +158,7 @@ enum ExternalArchiveTool {
         return false
     }
 
-    private static func emptyFolder(_ url: URL) {
-        let fm = FileManager.default
-        for k in (try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)) ?? [] {
-            try? fm.removeItem(at: k)
-        }
-    }
+    private static func emptyFolder(_ url: URL) { PermissionsHelper.emptyFolder(url) }
 
     private static func firstExisting(_ paths: [String]) -> String? {
         paths.first { FileManager.default.isExecutableFile(atPath: $0) }

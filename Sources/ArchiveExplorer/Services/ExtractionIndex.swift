@@ -46,7 +46,7 @@ final class ExtractionIndex: @unchecked Sendable {
     /// Cheap check for the list badge: path + size + mtime match and the folder exists.
     func destination(for item: ArchiveItem) -> URL? {
         lock.lock(); let entry = entries[Self.key(for: item)]; lock.unlock()
-        guard let entry else { return nil }
+        guard let entry, !entry.destination.isEmpty else { return nil }
         let url = URL(fileURLWithPath: entry.destination, isDirectory: true)
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
@@ -59,11 +59,24 @@ final class ExtractionIndex: @unchecked Sendable {
         return dest
     }
 
+    /// True when a media-only run already found this exact archive (same path, size,
+    /// date and fingerprint) to hold no media. Stored as an entry with an empty destination.
+    func isKnownNoMedia(_ item: ArchiveItem) -> Bool {
+        lock.lock(); let entry = entries[Self.key(for: item)]; lock.unlock()
+        guard let entry, entry.destination.isEmpty else { return false }
+        return Self.fingerprint(of: item) == entry.fingerprint
+    }
+
+    /// Records that a media-only extraction found no media in this archive.
+    func recordNoMedia(_ item: ArchiveItem) { save(item, destinationPath: "") }
+
     /// Records a successful extraction and saves the index.
-    func record(_ item: ArchiveItem, destination: URL) {
+    func record(_ item: ArchiveItem, destination: URL) { save(item, destinationPath: destination.path) }
+
+    private func save(_ item: ArchiveItem, destinationPath: String) {
         let entry = Entry(sourcePath: item.url.path, size: item.size, modified: item.modified,
                           fingerprint: Self.fingerprint(of: item) ?? "",
-                          destination: destination.path, extractedAt: Date())
+                          destination: destinationPath, extractedAt: Date())
         lock.lock()
         entries[Self.key(for: item)] = entry
         let snapshot = FileFormat(entries: entries)

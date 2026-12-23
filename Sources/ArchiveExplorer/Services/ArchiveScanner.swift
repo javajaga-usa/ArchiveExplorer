@@ -14,14 +14,31 @@ final class ArchiveScanner: @unchecked Sendable {
         var problems: [AccessProblem] = []
     }
 
-    private let state = ScanState()
+    /// Each scan gets its own state, so workers of a scan that is still winding down
+    /// can never add their results to the next scan's list.
+    private let lock = NSLock()
+    private var current: ScanState?
 
-    func cancel() { state.cancelled = true }
+    /// Stops the scan in progress (and any older one still winding down).
+    func cancel() {
+        lock.lock(); let s = current; lock.unlock()
+        s?.cancelled = true
+    }
+
+    private func begin(_ state: ScanState) {
+        lock.lock(); current?.cancelled = true; current = state; lock.unlock()
+    }
+
+    private func end(_ state: ScanState) {
+        lock.lock(); if current === state { current = nil }; lock.unlock()
+    }
 
     func scan(root: URL,
               sniffSignatures: Bool,
               onUpdate: @escaping @Sendable (Progress) -> Void) async -> Progress {
-        state.reset()
+        let state = ScanState()
+        begin(state)
+        defer { end(state) }
 
         let workers = max(2, ProcessInfo.processInfo.activeProcessorCount)
 
@@ -46,7 +63,6 @@ final class ArchiveScanner: @unchecked Sendable {
             if frontier.count >= workers * 4 { break }
         }
         units.append(contentsOf: frontier.map { ($0, true) })
-        let state = self.state
         await withTaskGroup(of: Void.self) { group in
             var next = 0
             func enqueue() {
@@ -57,7 +73,7 @@ final class ArchiveScanner: @unchecked Sendable {
                 }
             }
             for _ in 0..<min(workers, units.count) { enqueue() }
-            for await _ in group { enqueue() }
+            for await _ in group { if !state.cancelled { enqueue() } }
         }
 
         var final = state.snapshot()
@@ -118,7 +134,9 @@ final class ArchiveScanner: @unchecked Sendable {
                 state.add(problem: AccessProblem(path: path, reason: String(cString: strerror(entry.pointee.fts_errno))))
             case FTS_D:
                 guard level > 0 else { continue }
-                if isSkippedFolderName(name) { fts_set(fts, entry, FTS_SKIP); continue }
+                if isSkippedFolderName(name) || isSystemHiddenFolder(name, entry.pointee.fts_path) {
+                    fts_set(fts, entry, FTS_SKIP); continue
+                }
                 if !(name as NSString).pathExtension.isEmpty,
                    (try? URL(fileURLWithPath: path).resourceValues(forKeys: [.isPackageKey]).isPackage) == true {
                     // Bundles (.app, .photoslibrary…) are leaves; some are archives themselves.
@@ -179,6 +197,16 @@ final class ArchiveScanner: @unchecked Sendable {
 
     static func isSkippedFolderName(_ name: String) -> Bool { skippedFolderNames.contains(name) }
 
+    /// Folders macOS hides with the Finder "hidden" flag but whose names don't start with
+    /// a dot: ~/Library, /usr, /bin, /private… They hold caches and app data, never the
+    /// user's own archives, and scanning ~/Library is slow and can trigger privacy prompts.
+    /// Dot-folders the user made (`.photos`, `.backup`) are still scanned.
+    static func isSystemHiddenFolder(_ name: String, _ path: UnsafePointer<CChar>) -> Bool {
+        guard !name.hasPrefix(".") else { return false }
+        var st = stat()
+        return lstat(path, &st) == 0 && st.st_flags & UInt32(UF_HIDDEN) != 0
+    }
+
     /// Immediate, non-package subfolders (minus the skipped names); nil when the folder can't be read.
     private static func subfolders(of folder: URL) -> [URL]? {
         let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey]
@@ -186,6 +214,7 @@ final class ArchiveScanner: @unchecked Sendable {
             at: folder, includingPropertiesForKeys: keys, options: []) else { return nil }
         return items.filter {
             if isSkippedFolderName($0.lastPathComponent) { return false }
+            if isSystemHiddenFolder($0.lastPathComponent, $0.path) { return false }
             let v = try? $0.resourceValues(forKeys: Set(keys))
             return v?.isDirectory == true && v?.isPackage != true
         }
@@ -220,8 +249,6 @@ private final class ScanState: @unchecked Sendable {
         get { lock.lock(); defer { lock.unlock() }; return _cancelled }
         set { lock.lock(); _cancelled = newValue; lock.unlock() }
     }
-
-    func reset() { lock.lock(); progress = .init(); _cancelled = false; lock.unlock() }
 
     func add(problem: AccessProblem) { lock.lock(); progress.problems.append(problem); lock.unlock() }
 

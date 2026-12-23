@@ -39,12 +39,24 @@ enum UniqueName {
         return baseName(for: name)
     }
 
+    /// Shortens `name` (on a character boundary) so it is at most `maxBytes` in UTF-8;
+    /// macOS file names can't exceed 255 bytes.
+    static func fitting(_ name: String, maxBytes: Int) -> String {
+        guard name.utf8.count > maxBytes else { return name }
+        var out = ""
+        for ch in name {
+            if out.utf8.count + String(ch).utf8.count > maxBytes { break }
+            out.append(ch)
+        }
+        return out.isEmpty ? "archive" : out
+    }
+
     /// Creates and returns a new folder inside `parent`. Creation is atomic (mkdir fails
     /// if the name is taken), so parallel extractions of same-named archives never share a folder.
     /// `parent` must already exist: the Playground is never re-created here, so an
     /// unplugged drive fails loudly instead of filling a stray local folder.
     static func createFolder(for archiveName: String, in parent: URL) throws -> URL {
-        let base = folderBaseName(for: archiveName)
+        let base = fitting(folderBaseName(for: archiveName), maxBytes: 255 - 6)   // room for "_xxxxx"
         while true {
             let candidate = parent.appendingPathComponent("\(base)_\(randomCode())", isDirectory: true)
             if mkdir(candidate.path, 0o755) == 0 { return candidate }

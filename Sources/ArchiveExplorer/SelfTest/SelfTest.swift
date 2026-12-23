@@ -64,6 +64,12 @@ enum SelfTest {
               mixed.map(\.name).joined(separator: ","))
         check(mixed.map(\.parts.count) == [3, 2, 2, 1], "part counts")
         check(MultiPart.group([item("/d/m.mkv.002", .sevenZip)]).isEmpty, "numbered set without .001 dropped")
+        let rom = MultiPart.group([item("/d/game.zip", .zip), item("/d/game.z64", .zip)])
+        check(rom.count == 1 && rom[0].name == "game.zip" && !rom[0].isMultiPart, "game.zip + game.z64 ROM not grouped",
+              rom.map { "\($0.name):\($0.parts.count)" }.joined(separator: ","))
+        let long = String(repeating: "é", count: 200)   // 400 bytes
+        let fit = UniqueName.fitting(long, maxBytes: 249)
+        check(fit.utf8.count <= 249 && !fit.isEmpty && long.hasPrefix(fit), "long names shortened to fit 255 bytes")
 
         print("\n[MediaInspector]")
         check(MediaInspector.classify(entries: ["trip/a.JPG", "trip/b.heic", "trip/notes.txt"]) == .contains, "photos are media")
@@ -269,5 +275,100 @@ enum SelfTest {
                 check(MediaInspector.inspect(s7) != .unknown("Couldn't read contents"), "split 7z can be inspected via 7zz")
             }
         }
+
+        reviewFixTests(src: src, c: c, pg: pg, item: item, extractor: extractor, run: run, expectFiles: expectFiles,
+                       seven: seven, zstd: zstd)
+    }
+
+    // MARK: - Fixes from the 2026-12-23 review
+
+    private static func reviewFixTests(src: URL, c: URL, pg: URL,
+                                       item: (String) -> ArchiveItem,
+                                       extractor: (Extractor.Options, ExtractionIndex?, ProcessRegistry) -> Extractor,
+                                       run: (Extractor, ArchiveItem) -> (URL?, Error?),
+                                       expectFiles: (String, ArchiveItem, [String], Extractor?) -> Void,
+                                       seven: String?, zstd: String?) {
+        print("\n[Review fixes 2026-12-23]")
+        func isError(_ e: Error?, _ match: (Extractor.ExtractError) -> Bool) -> Bool {
+            (e as? Extractor.ExtractError).map(match) ?? false
+        }
+        let plainOpts = Extractor.Options(mediaFilesOnly: false, skipAlreadyExtracted: false)
+        let mediaOpts = Extractor.Options(mediaFilesOnly: true, skipAlreadyExtracted: false)
+
+        // 1. Finder-hidden folders without a dot (like ~/Library) are skipped; dot-folders aren't.
+        let scanRoot = src.appendingPathComponent("scanhidden")
+        sh("mkdir -p scanhidden/SysHidden scanhidden/.mine scanhidden/deep/a/b/SysHidden2 "
+           + "&& cp plain.zip scanhidden/SysHidden/s.zip && cp plain.zip scanhidden/.mine/m.zip "
+           + "&& cp plain.zip scanhidden/deep/a/b/SysHidden2/s2.zip "
+           + "&& chflags hidden scanhidden/SysHidden scanhidden/deep/a/b/SysHidden2", in: src)
+        let names = Set(scan(scanRoot).map(\.name))
+        check(!names.contains("s.zip") && !names.contains("s2.zip"), "Finder-hidden folders (like ~/Library) skipped",
+              names.sorted().joined(separator: ","))
+        check(names.contains("m.zip"), "dot-folders still scanned")
+
+        // 3. .tar.zst full of photos counts as media.
+        if let zstd, seven != nil {
+            sh("tar -cf p.tar -C c photos && '\(zstd)' -q p.tar -o pz.tar.zst", in: src)
+            let r = MediaInspector.inspect(item("pz.tar.zst"))
+            check(r == .contains, ".tar.zst with photos is media", "\(r)")
+        } else { skipped.append(".tar.zst media inspection (needs zstd + 7zz)") }
+
+        // 4. Read-only folders inside an archive: media-only pruning still works.
+        sh("mkdir -p rosrc/ro/sub && printf J > rosrc/ro/sub/pic.jpg && echo t > rosrc/ro/sub/notes.txt "
+           + "&& chmod 555 rosrc/ro/sub rosrc/ro && cd rosrc && zip -qr ../ro.zip ro && cd .. && chmod -R u+w rosrc", in: src)
+        let (rd, re) = run(extractor(mediaOpts, nil, ProcessRegistry()), item("ro.zip"))
+        let rf = (rd.map(files(in:)) ?? []).filter { $0 != ManifestWriter.folderManifestName }
+        check(rf == ["ro/sub/pic.jpg"], "media-only prunes inside read-only folders",
+              re?.localizedDescription ?? rf.joined(separator: ", "))
+
+        // 5. Nested + media-only: an inner archive that can't be opened is kept, not deleted.
+        sh("mkdir -p nest2 && cd c && zip -qr -P innerpw ../nest2/locked.zip photos && cd ../nest2 "
+           + "&& printf J > top.jpg && zip -q ../outer2.zip locked.zip top.jpg", in: src)
+        var nm = mediaOpts; nm.extractNested = true
+        do {
+            let (dest, notes) = try extractor(nm, nil, ProcessRegistry()).extractReporting(item("outer2.zip"), progress: { _ in })
+            let nf = files(in: dest)
+            check(nf.contains("locked.zip") && nf.contains("top.jpg") && !notes.isEmpty,
+                  "nested + media-only keeps the locked inner archive and says so", nf.joined(separator: ", "))
+        } catch { check(false, "nested + media-only keeps the locked inner archive and says so", error.localizedDescription) }
+
+        // 6. A damaged zip isn't reported as password protected.
+        sh("head -c 600 plain.zip > broken.zip", in: src)
+        let (_, be) = run(extractor(plainOpts, nil, ProcessRegistry()), item("broken.zip"))
+        check(be != nil && !isError(be, { if case .passwordRequired = $0 { return true }; if case .wrongPassword = $0 { return true }; return false }),
+              "damaged zip fails without asking for a password", be?.localizedDescription ?? "succeeded?!")
+
+        // 7. Disk images: plain, encrypted without a password (fails fast, no dialog), encrypted with one.
+        let dmgOK = sh("hdiutil create -quiet -srcfolder c/photos -format UDZO plain.dmg "
+                       + "&& printf 'dmgpw' | hdiutil create -quiet -encryption AES-128 -stdinpass -srcfolder c/photos -format UDZO enc.dmg", in: src)
+        if dmgOK {
+            expectFiles("disk image", item("plain.dmg"), ["a.jpg"], nil)
+            let t0 = Date()
+            let (_, de) = run(extractor(plainOpts, nil, ProcessRegistry()), item("enc.dmg"))
+            check(isError(de, { if case .passwordRequired = $0 { return true }; return false }) && Date().timeIntervalSince(t0) < 60,
+                  "encrypted disk image without password asks for one (no dialog)", de?.localizedDescription ?? "succeeded?!")
+            var dp = plainOpts; dp.passwordCandidates = ["nope", "dmgpw"]
+            expectFiles("encrypted disk image with saved password", item("enc.dmg"), ["a.jpg"], extractor(dp, nil, ProcessRegistry()))
+        } else { skipped.append("disk images (hdiutil create failed)") }
+
+        // 8. Remembered "no media": the second media-only run skips the archive.
+        sh("mkdir -p nomedia && echo x > nomedia/a.swift && echo y > nomedia/b.txt && zip -qr nomedia.zip nomedia", in: src)
+        let idx = ExtractionIndex(playground: pg)
+        let mi = Extractor.Options(mediaFilesOnly: true, skipAlreadyExtracted: true)
+        let (_, n1) = run(extractor(mi, idx, ProcessRegistry()), item("nomedia.zip"))
+        check(isError(n1, { if case .noMedia = $0 { return true }; return false }) && idx.isKnownNoMedia(item("nomedia.zip")),
+              "no-media archive remembered in the index", n1?.localizedDescription ?? "succeeded?!")
+        check(ExtractionIndex(playground: pg).destination(for: item("nomedia.zip")) == nil, "no-media entry isn't shown as already extracted")
+    }
+
+    private static func scan(_ root: URL) -> [ArchiveItem] {
+        let sem = DispatchSemaphore(value: 0)
+        var found: [ArchiveItem] = []
+        Task.detached {
+            found = await ArchiveScanner().scan(root: root, sniffSignatures: true) { _ in }.found
+            sem.signal()
+        }
+        sem.wait()
+        return found
     }
 }

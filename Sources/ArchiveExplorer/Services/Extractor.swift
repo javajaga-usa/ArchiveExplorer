@@ -75,26 +75,44 @@ struct Extractor {
 
     /// Returns the folder the archive was extracted into.
     func extract(_ item: ArchiveItem, progress: @escaping (String) -> Void) throws -> URL {
+        try extractReporting(item, progress: progress).destination
+    }
+
+    /// Like `extract`, plus notes worth showing in the result (e.g. inner archives
+    /// that couldn't be opened and were kept as they are).
+    func extractReporting(_ item: ArchiveItem,
+                          progress: @escaping (String) -> Void) throws -> (destination: URL, notes: [String]) {
         if registry.isCancelled { throw ExtractError.cancelled }
 
         if options.skipAlreadyExtracted, let done = index?.verifiedDestination(for: item) {
             throw ExtractError.alreadyExtracted(done)
         }
+        // Media-only runs remember archives that held no media, so a rescan doesn't
+        // extract them in full again just to delete everything.
+        if options.skipAlreadyExtracted, options.mediaFilesOnly, !options.extractNested,
+           index?.isKnownNoMedia(item) == true {
+            throw ExtractError.noMedia
+        }
 
-        // Free-space check: the uncompressed size is rarely known up front, so assume
-        // up to 3× the archive size, minus what other running extractions have claimed.
-        let needed = item.size * 3
+        // Free-space check. The uncompressed size is rarely known up front, so assume up
+        // to 3× the archive (disk images hold about their own size, so 1.1× for those).
+        // Parallel jobs each claim only the archive's own size from the shared pool: that
+        // much is surely written, and claiming the full estimate would count the space
+        // twice once a job's files start landing (free space already shrinks for them).
+        let factor: Double = [.dmg, .iso].contains(item.kind) ? 1.1 : 3
+        let needed = Int64(Double(item.size) * factor)
+        let claim = item.size
         if let free = PlaygroundStore.availableSpace(playground) {
-            guard reservations.reserve(needed, ifAvailable: free) else {
+            guard reservations.reserve(claim, ifAvailable: free, alsoNeeding: needed) else {
                 let fmt = { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }
                 throw ExtractError.notEnoughSpace(
-                    "Not enough free space in the Playground: needs about \(fmt(needed)) "
-                    + "(3× the archive), \(fmt(max(0, free - reservations.total))) available. Skipped.")
+                    "Not enough free space in the Playground: needs about \(fmt(needed)), "
+                    + "\(fmt(max(0, free - reservations.total))) available. Skipped.")
             }
         } else {
-            reservations.reserve(needed, ifAvailable: .max)
+            reservations.reserve(claim, ifAvailable: .max)
         }
-        defer { reservations.release(needed) }
+        defer { reservations.release(claim) }
 
         let destination: URL
         do {
@@ -107,12 +125,15 @@ struct Extractor {
         do {
             try extractTryingPasswords(item, to: destination, progress: progress)
 
+            // Inner archives that couldn't be opened (e.g. unknown password). They are
+            // kept even in media-only mode so photos inside them aren't silently lost.
+            var keptInner: [URL] = []
             if options.extractNested {
-                try extractNested(in: destination, depth: 1, progress: progress)
+                try extractNested(in: destination, depth: 1, progress: progress, kept: &keptInner)
             }
             if options.mediaFilesOnly {
                 progress("Keeping media files only…")
-                pruneToMedia(destination)
+                pruneToMedia(destination, keep: Set(keptInner.map(\.standardizedFileURL.path)))
                 if !ExternalArchiveTool.dirHasFiles(destination) { throw ExtractError.noMedia }
             }
             if registry.isCancelled { throw ExtractError.cancelled }
@@ -122,10 +143,18 @@ struct Extractor {
                                                    mediaOnly: options.mediaFilesOnly)
             }
             index?.record(item, destination: destination)
-            return destination
+            var notes: [String] = []
+            if !keptInner.isEmpty {
+                let names = keptInner.map(\.lastPathComponent)
+                notes.append("\(names.count) inner archive\(names.count == 1 ? "" : "s") couldn't be opened and "
+                             + "\(names.count == 1 ? "was" : "were") kept as-is: "
+                             + names.prefix(5).joined(separator: ", ") + (names.count > 5 ? "…" : ""))
+            }
+            return (destination, notes)
         } catch {
-            try? FileManager.default.removeItem(at: destination)   // leave nothing half-written
+            PermissionsHelper.removeTree(destination)   // leave nothing half-written
             if registry.isCancelled { throw ExtractError.cancelled }
+            if case ExtractError.noMedia = error, !options.extractNested { index?.recordNoMedia(item) }
             throw error
         }
     }
@@ -238,8 +267,14 @@ struct Extractor {
                 throw ExtractError.toolFailed("Could not read \(part.lastPathComponent).")
             }
             defer { try? input.close() }
-            while let chunk = try? input.read(upToCount: 4 << 20), !chunk.isEmpty {
+            while true {
                 if registry.isCancelled { throw ExtractError.cancelled }
+                let chunk: Data
+                do { chunk = try input.read(upToCount: 4 << 20) ?? Data() } catch {
+                    // A read error must not quietly produce a truncated archive.
+                    throw ExtractError.toolFailed("Could not read \(part.lastPathComponent): \(error.localizedDescription)")
+                }
+                if chunk.isEmpty { break }
                 try out.write(contentsOf: chunk)
             }
         }
@@ -335,10 +370,9 @@ struct Extractor {
         let d = ProcessRunner.run("/usr/bin/ditto", ["-x", "-k", archive.path, dest.path], registry: registry)
         if d.cancelled { throw ExtractError.cancelled }
         if d.status == 0 { return }
-        let e = d.stderr.lowercased()
-        if e.contains("decompress") || e.contains("passphrase") || e.contains("password") {
-            throw ExtractError.passwordRequired
-        }
+        // Don't decide "password protected" from ditto's errors: its generic
+        // decompression failures look the same for damaged or unusual zips. tar and
+        // 7-Zip below report encryption reliably, and they also open what ditto can't.
         emptyFolder(dest)
         let t = ProcessRunner.run("/usr/bin/tar", ["-x", "--no-same-owner", "--no-same-permissions",
                                                    "--passphrase", tarPassphrase(nil),
@@ -445,12 +479,15 @@ struct Extractor {
         progress("Attaching disk image…")
         let mountPoint = FileManager.default.temporaryDirectory
             .appendingPathComponent("archiveexplorer-\(UUID().uuidString)", isDirectory: true)
-        var args = ["attach", image.path, "-nobrowse", "-readonly", "-noverify",
-                    "-noautoopen", "-mountpoint", mountPoint.path]
-        // hdiutil reads the password from stdin, so it never appears in the process list.
-        if let password, !password.isEmpty { args.append("-stdinpass") }
+        // -stdinpass always: without it hdiutil asks for the password of an encrypted
+        // image in a macOS dialog, one per parallel job. With it, the password comes from
+        // stdin (never the process list), and "no password" is an empty one, which fails
+        // fast so the next saved password can be tried. hdiutil reads up to a NUL and
+        // would keep a trailing newline as part of the password, so none is sent.
+        let args = ["attach", image.path, "-nobrowse", "-readonly", "-noverify",
+                    "-noautoopen", "-stdinpass", "-mountpoint", mountPoint.path]
         let attach = ProcessRunner.run("/usr/bin/hdiutil", args,
-                                       stdin: (password?.isEmpty == false) ? password : nil, registry: registry)
+                                       stdin: (password ?? "") + "\u{0}", registry: registry)
         if attach.cancelled {
             _ = ProcessRunner.run("/usr/bin/hdiutil", ["detach", mountPoint.path, "-force"])
             throw ExtractError.cancelled
@@ -479,7 +516,8 @@ struct Extractor {
 
     /// Finds archives inside `root`, extracts each into a sibling `name_code` folder,
     /// and deletes the inner archive once that worked. Recurses up to `maxNestedDepth`.
-    private func extractNested(in root: URL, depth: Int, progress: @escaping (String) -> Void) throws {
+    private func extractNested(in root: URL, depth: Int, progress: @escaping (String) -> Void,
+                               kept: inout [URL]) throws {
         guard depth <= options.maxNestedDepth else { return }
         let inner = MultiPart.group(Self.archivesInside(root))
             .filter { !Self.nestedExcluded.contains($0.kind) && !MediaInspector.isSoftwarePackageName($0.name) }
@@ -487,16 +525,18 @@ struct Extractor {
             if registry.isCancelled { throw ExtractError.cancelled }
             progress("Extracting inner archive \(item.name)…")
             guard let folder = try? UniqueName.createFolder(for: item.name, in: item.url.deletingLastPathComponent())
-            else { continue }
+            else { kept.append(contentsOf: item.parts); continue }
             do {
                 try extractTryingPasswords(item, to: folder, progress: progress)
                 for part in item.parts { try? FileManager.default.removeItem(at: part) }
-                try extractNested(in: folder, depth: depth + 1, progress: progress)
+                try extractNested(in: folder, depth: depth + 1, progress: progress, kept: &kept)
             } catch ExtractError.cancelled {
                 throw ExtractError.cancelled
             } catch {
-                // Keep the inner archive as-is; drop the empty/partial folder.
-                try? FileManager.default.removeItem(at: folder)
+                // Keep the inner archive as-is (and remember it, so media-only pruning
+                // doesn't delete it); drop the empty/partial folder.
+                PermissionsHelper.removeTree(folder)
+                kept.append(contentsOf: item.parts)
             }
         }
     }
@@ -545,8 +585,10 @@ struct Extractor {
         return ArchiveKind.kind(forSignature: [UInt8](d)) == .tar
     }
 
-    /// Deletes every non-media file under `root`, then removes the folders left empty.
-    private func pruneToMedia(_ root: URL) {
+    /// Deletes every non-media file under `root` (except the paths in `keep`), then
+    /// removes the folders left empty.
+    private func pruneToMedia(_ root: URL, keep: Set<String> = []) {
+        PermissionsHelper.makeFoldersWritable(root)   // read-only folders would block the deletes
         let fm = FileManager.default
         guard let e = fm.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey],
                                     options: [], errorHandler: { _, _ in true }) else { return }
@@ -554,7 +596,8 @@ struct Extractor {
         for case let u as URL in e {
             let isFile = (try? u.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) ?? false
             if isFile {
-                if !MediaInspector.hasExtension(u.lastPathComponent, in: MediaInspector.mediaExtensions) {
+                if !MediaInspector.hasExtension(u.lastPathComponent, in: MediaInspector.mediaExtensions),
+                   !keep.contains(u.standardizedFileURL.path) {
                     try? fm.removeItem(at: u)
                 }
             } else {
@@ -568,11 +611,7 @@ struct Extractor {
         }
     }
 
-    private func emptyFolder(_ url: URL) {
-        let fm = FileManager.default
-        let kids = (try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)) ?? []
-        for k in kids { try? fm.removeItem(at: k) }
-    }
+    private func emptyFolder(_ url: URL) { PermissionsHelper.emptyFolder(url) }
 
     private func interpret(_ r: ProcessResult, fallback: String) -> Error {
         if r.cancelled { return ExtractError.cancelled }
@@ -600,10 +639,12 @@ final class SpaceReservations: @unchecked Sendable {
 
     var total: Int64 { lock.lock(); defer { lock.unlock() }; return reserved }
 
+    /// Claims `bytes` when `free`, minus what other jobs claimed, still leaves room for
+    /// `needed` (the job's full estimate; defaults to `bytes`).
     @discardableResult
-    func reserve(_ bytes: Int64, ifAvailable free: Int64) -> Bool {
+    func reserve(_ bytes: Int64, ifAvailable free: Int64, alsoNeeding needed: Int64? = nil) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard free == .max || reserved + bytes <= free else { return false }
+        guard free == .max || reserved + max(bytes, needed ?? bytes) <= free else { return false }
         reserved += bytes
         return true
     }

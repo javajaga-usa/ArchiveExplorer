@@ -54,7 +54,8 @@ enum ProcessRunner {
     private static let ignoreSigpipe: Void = { signal(SIGPIPE, SIG_IGN) }()
 
     /// - Parameters:
-    ///   - stdin: text written to the tool's standard input, then closed. When nil the
+    ///   - stdin: text written to the tool's standard input exactly as given (no newline
+    ///     is added), then closed. When nil the
     ///     tool gets /dev/null so it can never sit waiting on an interactive prompt.
     ///   - stdoutTo: when set, standard output is written to this file instead of captured.
     ///   - environment: extra environment variables for the tool.
@@ -122,7 +123,7 @@ enum ProcessRunner {
             // Write on a background thread too, in case the tool doesn't read stdin at all.
             DispatchQueue.global(qos: .utility).async {
                 let h = inPipe.fileHandleForWriting
-                try? h.write(contentsOf: Data((stdin + "\n").utf8))
+                try? h.write(contentsOf: Data(stdin.utf8))
                 try? h.close()
             }
         }

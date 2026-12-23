@@ -31,6 +31,40 @@ enum PermissionsHelper {
         NSWorkspace.shared.open(url)
     }
 
+    /// Gives the user read/write/search permission on `root` and every folder under it,
+    /// so the files inside can be listed and deleted. Archives often store read-only
+    /// folders (r-x), which would otherwise block media-only pruning and clean-up.
+    /// Folders are fixed as they are reached, before the enumerator descends into them.
+    static func makeFoldersWritable(_ root: URL) {
+        func fix(_ path: String) {
+            var st = stat()
+            guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return }
+            let mode = st.st_mode & 0o7777
+            if mode & S_IRWXU != S_IRWXU { chmod(path, mode | S_IRWXU) }
+        }
+        fix(root.path)
+        guard let e = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey],
+                                                     options: [], errorHandler: { _, _ in true }) else { return }
+        for case let u as URL in e where (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+            fix(u.path)
+        }
+    }
+
+    /// Deletes a folder tree even when the archive stored some of its folders read-only.
+    static func removeTree(_ url: URL) {
+        makeFoldersWritable(url)
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    /// Deletes everything inside `url`, keeping the folder itself.
+    static func emptyFolder(_ url: URL) {
+        makeFoldersWritable(url)
+        let fm = FileManager.default
+        for k in (try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)) ?? [] {
+            try? fm.removeItem(at: k)
+        }
+    }
+
     /// Make every extracted file and folder readable and writable by the user,
     /// and drop the quarantine flag so Finder opens them without warnings.
     static func normalize(extractedAt root: URL, removeQuarantine: Bool) {

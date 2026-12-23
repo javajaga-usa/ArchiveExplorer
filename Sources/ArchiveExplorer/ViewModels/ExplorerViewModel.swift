@@ -64,6 +64,8 @@ final class ExplorerViewModel: ObservableObject {
 
     private let scanner = ArchiveScanner()
     private var scanTask: Task<Void, Never>?
+    /// Bumped by every new scan, so progress from an older scan is ignored.
+    private var scanGeneration = 0
     private var extractTask: Task<Void, Never>?
     private var registry: ProcessRegistry?
     private var index: ExtractionIndex?
@@ -193,17 +195,20 @@ final class ExplorerViewModel: ObservableObject {
         needsFullDiskAccess = PermissionsHelper.isProtected(url) && !PermissionsHelper.hasFullDiskAccess()
 
         let sniff = sniffSignatures
+        scanGeneration += 1
+        let generation = scanGeneration
         scanTask = Task { [scanner] in
             let final = await scanner.scan(root: url, sniffSignatures: sniff) { progress in
                 Task { @MainActor [weak self] in
-                    guard let self, self.isScanning else { return }
+                    // Late updates from an earlier scan must not replace this scan's list.
+                    guard let self, self.isScanning, self.scanGeneration == generation else { return }
                     self.items = progress.found
                     self.problems = progress.problems
                     self.foldersVisited = progress.foldersVisited
                     self.filesChecked = progress.filesChecked
                 }
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, self.scanGeneration == generation else { return }
             self.items = final.found
             self.problems = final.problems
             self.foldersVisited = final.foldersVisited
@@ -243,7 +248,7 @@ final class ExplorerViewModel: ObservableObject {
                 func enqueue() {
                     guard next < pending.count, !Task.isCancelled else { return }
                     let item = pending[next]; next += 1
-                    group.addTask { (item.url, MediaInspector.inspect(item)) }
+                    group.addTask { (item.url, await Self.offPool { MediaInspector.inspect(item) }) }
                 }
                 for _ in 0..<min(workers, pending.count) { enqueue() }
                 for await (url, result) in group {
@@ -310,8 +315,10 @@ final class ExplorerViewModel: ObservableObject {
                             return (i, ExtractionResult(archive: item, status: .cancelled, destination: nil, message: "Cancelled"))
                         }
                         await MainActor.run { [weak self] in self?.setRunning(item, "Starting…") }
-                        let result = Self.runOne(extractor, item) { message in
-                            Task { @MainActor [weak self] in self?.setRunning(item, message) }
+                        let result = await Self.offPool {
+                            Self.runOne(extractor, item) { message in
+                                Task { @MainActor [weak self] in self?.setRunning(item, message) }
+                            }
                         }
                         await MainActor.run { [weak self] in self?.running.removeAll { $0.id == item.url } }
                         return (i, result)
@@ -352,13 +359,22 @@ final class ExplorerViewModel: ObservableObject {
         }
     }
 
+    /// Runs blocking work (tools we wait on) on a GCD thread instead of one of Swift
+    /// concurrency's few cooperative threads, so a long extraction can't starve a scan
+    /// or media inspection running at the same time.
+    nonisolated static func offPool<T>(_ work: @escaping () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async { continuation.resume(returning: work()) }
+        }
+    }
+
     /// Extracts one archive and turns the outcome into a result row.
     nonisolated static func runOne(_ extractor: Extractor, _ item: ArchiveItem,
                                    progress: @escaping (String) -> Void) -> ExtractionResult {
         do {
-            let dest = try extractor.extract(item, progress: progress)
+            let (dest, notes) = try extractor.extractReporting(item, progress: progress)
             return ExtractionResult(archive: item, status: .success, destination: dest,
-                                    message: "Extracted to \(dest.lastPathComponent)")
+                                    message: (["Extracted to \(dest.lastPathComponent)"] + notes).joined(separator: ". "))
         } catch Extractor.ExtractError.cancelled {
             return ExtractionResult(archive: item, status: .cancelled, destination: nil, message: "Cancelled")
         } catch Extractor.ExtractError.noMedia {

@@ -62,6 +62,13 @@ enum MediaInspector {
         case .gzip, .bzip2, .xz, .zstd, .lzma, .lz4:
             let inner = UniqueName.baseName(for: item.name)
             return hasExtension(inner, in: mediaExtensions) ? .contains : .none
+        case .tarZst, .tarLz4:
+            // bsdtar can't read these, and 7-Zip lists only the inner `.tar`, which would
+            // wrongly read as "not media". List the tar inside the compressed stream instead.
+            guard let paths = listCompressedTar(item) else {
+                return .unknown("Couldn't read contents (compressed tar)")
+            }
+            return classify(entries: paths)
         default:
             break
         }
@@ -95,6 +102,29 @@ enum MediaInspector {
         guard let dot = path.lastIndex(of: ".") else { return false }
         let ext = path[path.index(after: dot)...].lowercased()
         return set.contains(ext)
+    }
+
+    /// Entry paths of a `.tar.zst` / `.tar.lz4`, by streaming the decompressor into
+    /// `tar -t`. Nil when no decompressor is available or the listing fails.
+    private static func listCompressedTar(_ item: ArchiveItem) -> [String]? {
+        let fm = FileManager.default
+        var decompressor: [String]? = nil
+        if item.kind == .tarZst {
+            if let seven = ExternalArchiveTool.sevenZip {
+                decompressor = [seven.path, "x", "-so", "-p"]
+            } else if let zstd = ["/opt/homebrew/bin/zstd", "/usr/local/bin/zstd"].first(where: fm.isExecutableFile(atPath:)) {
+                decompressor = [zstd, "-d", "-c", "-q"]
+            }
+        } else if let lz4 = ["/opt/homebrew/bin/lz4", "/usr/local/bin/lz4"].first(where: fm.isExecutableFile(atPath:)) {
+            decompressor = [lz4, "-d", "-c", "-q"]
+        }
+        guard let decompressor else { return nil }
+        // Paths go in as positional parameters, never into the script text.
+        let script = "\"$@\" 2>/dev/null | /usr/bin/tar -tf -"
+        let r = ProcessRunner.run("/bin/sh", ["-c", script, "sh"] + decompressor + [item.url.path])
+        let lines = r.stdout.split(whereSeparator: \.isNewline).map(String.init)
+        guard r.status == 0, !lines.isEmpty else { return nil }
+        return lines
     }
 
     /// Entry paths via bsdtar, falling back to 7-Zip (multi-part sets, RAR5…).
