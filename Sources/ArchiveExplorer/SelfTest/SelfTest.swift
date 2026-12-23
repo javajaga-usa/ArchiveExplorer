@@ -332,8 +332,11 @@ enum SelfTest {
                   "nested + media-only keeps the locked inner archive and says so", nf.joined(separator: ", "))
         } catch { check(false, "nested + media-only keeps the locked inner archive and says so", error.localizedDescription) }
 
-        // 6. A damaged zip isn't reported as password protected.
-        sh("head -c 600 plain.zip > broken.zip", in: src)
+        // 6. A damaged zip isn't reported as password protected. The cut lands inside
+        // a deflated entry: cutting only the central directory (as plain.zip's tiny
+        // stored files allow) isn't damage, since ditto and tar recover every file and exit 0.
+        sh("mkdir -p damaged && seq 1 20000 > damaged/big.txt && cd damaged && zip -q ../whole.zip big.txt "
+           + "&& cd .. && head -c 8000 whole.zip > broken.zip", in: src)
         let (_, be) = run(extractor(plainOpts, nil, ProcessRegistry()), item("broken.zip"))
         check(be != nil && !isError(be, { if case .passwordRequired = $0 { return true }; if case .wrongPassword = $0 { return true }; return false }),
               "damaged zip fails without asking for a password", be?.localizedDescription ?? "succeeded?!")
